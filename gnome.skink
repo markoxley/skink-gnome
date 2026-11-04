@@ -423,6 +423,19 @@ extern fn gtk_image_set_from_icon_name(i: string, name: string)
 extern fn gtk_image_set_pixel_size(i: string, size: int)
 extern fn gtk_image_set_icon_size(i: string, size: int)
 
+// builder (Glade .ui files)
+extern fn gtk_builder_new() -> string
+extern fn gtk_builder_new_from_file(path: string) -> string
+extern fn gtk_builder_new_from_string(s: string, len: int64) -> string
+extern fn gtk_builder_add_from_file(b: string, path: string, err: string) -> int
+extern fn gtk_builder_add_from_string(b: string, s: string, len: int64, err: string) -> int
+extern fn gtk_builder_get_object(b: string, id: string) -> string
+extern fn gtk_builder_get_objects(b: string) -> string
+extern fn gtk_builder_set_translation_domain(b: string, d: string)
+extern fn gtk_builder_cscope_new() -> string
+extern fn gtk_builder_cscope_add_callback_symbol(scope: string, name: string, cb: string)
+extern fn gtk_builder_set_scope(b: string, scope: string)
+
 // menus + actions
 extern fn gtk_menu_button_new() -> string
 extern fn gtk_menu_button_set_menu_model(mb: string, m: string)
@@ -2286,7 +2299,74 @@ pub fn ImageSetIconSize(i: string, size: int) {
     gtk_image_set_icon_size(i, size)
 }
 
-// --- menu button ---
+// --- GtkBuilder (Glade .ui files) ---
+
+// BuilderNew creates an empty GtkBuilder — feed it UI XML with
+// BuilderAddFromFile or BuilderAddFromString.
+pub fn BuilderNew() -> string {
+    return gtk_builder_new()
+}
+
+// BuilderNewFromFile creates a builder already loaded with the .ui
+// file at path ("" on failure). For error details prefer BuilderNew +
+// BuilderAddFromFile.
+pub fn BuilderNewFromFile(path: string) -> string {
+    return gtk_builder_new_from_file(path)
+}
+
+// BuilderNewFromString creates a builder loaded from UI XML text
+// ("" on failure).
+pub fn BuilderNewFromString(xml: string) -> string {
+    return gtk_builder_new_from_string(xml, int64(str.Len(xml)))
+}
+
+// BuilderAddFromFile merges the .ui file at path into the builder;
+// returns false on parse/file errors.
+pub fn BuilderAddFromFile(b: string, path: string) -> bool {
+    return gtk_builder_add_from_file(b, path, nullp()) != 0
+}
+
+// BuilderAddFromString merges UI XML text into the builder; returns
+// false on parse errors.
+pub fn BuilderAddFromString(b: string, xml: string) -> bool {
+    return gtk_builder_add_from_string(b, xml, int64(str.Len(xml)), nullp()) != 0
+}
+
+// BuilderGetObject looks up a widget or object by its XML id —
+// every widget function accepts the returned handle (e.g.
+// WindowPresent on a <object class="GtkWindow" id="main">).
+pub fn BuilderGetObject(b: string, id: string) -> string {
+    return gtk_builder_get_object(b, id)
+}
+
+// BuilderSetTranslationDomain sets the gettext domain used to
+// translate strings in the loaded UI.
+pub fn BuilderSetTranslationDomain(b: string, domain: string) {
+    gtk_builder_set_translation_domain(b, domain)
+}
+
+// BuilderCScopeNew creates a callback scope — bind names to Skink
+// handler functions so <signal handler="name"> attributes inside a
+// Glade file resolve to your code when the XML is parsed.
+pub fn BuilderCScopeNew() -> string {
+    return gtk_builder_cscope_new()
+}
+
+// BuilderCScopeAddCallback binds name to cb so <signal handler="name">
+// in the UI file connects to the Skink function. cb has shape
+// fn(arg: string) — for signals with no extra parameters it receives
+// the <signal object="..."> user-data ("" if unset); for signals with
+// one extra parameter it receives that parameter.
+pub fn BuilderCScopeAddCallback(scope: string, name: string, cb: fn(string)) {
+    gtk_builder_cscope_add_callback_symbol(scope, name, cbPtr0(cb))
+}
+
+// BuilderSetCScope installs a callback scope on the builder — call
+// BEFORE BuilderAddFromFile/FromString so signal handlers in the XML
+// resolve against it.
+pub fn BuilderSetCScope(b: string, scope: string) {
+    gtk_builder_set_scope(b, scope)
+}
 
 // MenuButtonNew creates a button that pops open a GMenu.
 pub fn MenuButtonNew() -> string {

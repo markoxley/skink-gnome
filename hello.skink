@@ -63,7 +63,7 @@ fn onActivate(app: string) {
 
     content := gnome.BoxNew(gnome.OrientVertical, 12)
     gnome.WidgetSetMarginAll(content, 18)
-    gnome.BoxAppend(gOverlay, content)
+    adwaita.ToastOverlaySetChild(gOverlay, content)
 
     // Counter button — shows a toast per click.
     btn := gnome.ButtonNew("Click me")
