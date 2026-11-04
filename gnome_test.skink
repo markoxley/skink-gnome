@@ -1,0 +1,420 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    skink-gnome/gnome_test.skink
+// Purpose: Test suite for the gnome module — GTK version reporting,
+//          application-id validation, application construction, and a
+//          display-gated widget smoke test exercising constructors and
+//          property round-trips across the whole bound widget set.
+//          Widget tests are skipped on headless systems (no display).
+// Author:  Mark Oxley
+// Created: 2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+module gnome_test
+
+import "gnome"
+import "std/testing"
+
+// TestVersion verifies the GTK runtime version reports as 4.x.
+pub fn TestVersion() {
+    testing.AssertEqualInt(4, gnome.MajorVersion(), "GTK major version is 4")
+    testing.AssertTrue(gnome.MinorVersion() >= 0, "minor version non-negative")
+    testing.AssertTrue(gnome.MicroVersion() >= 0, "micro version non-negative")
+    testing.AssertContains(gnome.Version(), ".", "version string is dotted")
+}
+
+// TestAppIdIsValid verifies application-id validation accepts
+// reverse-DNS IDs and rejects malformed ones.
+pub fn TestAppIdIsValid() {
+    testing.AssertTrue(gnome.AppIdIsValid("com.example.App"), "valid dotted id")
+    testing.AssertTrue(gnome.AppIdIsValid("org.gnome.TextEditor"), "valid gnome id")
+    testing.AssertFalse(gnome.AppIdIsValid(""), "empty id rejected")
+    testing.AssertFalse(gnome.AppIdIsValid("app"), "single element rejected")
+    testing.AssertFalse(gnome.AppIdIsValid("com.example."), "trailing dot rejected")
+}
+
+// TestApplicationNew creates a GtkApplication — construction needs no
+// display (registration happens at run time).
+pub fn TestApplicationNew() {
+    app := gnome.ApplicationNew("com.example.SkinkGnomeTest")
+    testing.AssertTrue(int64(app) != 0, "application handle is non-null")
+    gnome.Unref(app)
+}
+
+// TestSignalConnect verifies a handler id comes back from connecting
+// and that disconnect works — needs no display since GApplication is
+// display-free until run.
+pub fn TestSignalConnect() {
+    app := gnome.ApplicationNew("com.example.SkinkGnomeSignal")
+    id := gnome.Signal(app, "activate", onTestActivate)
+    testing.AssertTrue(id > int64(0), "signal connect returns handler id")
+    gnome.SignalDisconnect(app, id)
+    gnome.Unref(app)
+}
+
+// onTestActivate is the Signal test's callback — never invoked, only
+// connected, but must be a real top-level fn.
+fn onTestActivate(obj: string) {
+}
+
+// TestMenuAndAction verifies GMenu construction, action creation, and
+// menu item insertion — all display-free GIO objects.
+pub fn TestMenuAndAction() {
+    menu := gnome.MenuNew()
+    gnome.MenuAppend(menu, "_Quit", "app.quit")
+    gnome.MenuPrepend(menu, "_Open", "app.open")
+    gnome.MenuInsert(menu, 1, "_Save", "app.save")
+    sec := gnome.MenuNew()
+    gnome.MenuAppend(sec, "_About", "app.about")
+    gnome.MenuAppendSection(menu, "", sec)
+    sub := gnome.MenuNew()
+    gnome.MenuAppend(sub, "_Full", "app.full")
+    gnome.MenuAppendSubmenu(menu, "Z_oom", sub)
+    gnome.MenuRemove(menu, 0)
+    gnome.MenuRemoveAll(sec)
+
+    act := gnome.SimpleActionNew("quit")
+    testing.AssertTrue(int64(act) != 0, "action handle is non-null")
+    gnome.SimpleActionSetEnabled(act, false)
+    gnome.SimpleActionSetEnabled(act, true)
+
+    gnome.Unref(sub)
+    gnome.Unref(sec)
+    gnome.Unref(act)
+    gnome.Unref(menu)
+}
+
+// TestWidgets exercises every widget constructor and the key property
+// accessors — requires a display, so it early-returns on headless
+// systems.
+pub fn TestWidgets() {
+    if !gnome.InitCheck() {
+        println("SKIP TestWidgets: no display")
+        return
+    }
+
+    win := gnome.WindowNew()
+    gnome.WindowSetTitle(win, "gnome test")
+    testing.AssertEqualString("gnome test", gnome.WindowGetTitle(win), "window title round-trip")
+    gnome.WindowSetDefaultSize(win, 320, 200)
+
+    hb := gnome.HeaderBarNew()
+    gnome.HeaderBarSetShowTitleButtons(hb, false)
+    gnome.HeaderBarSetShowTitleButtons(hb, true)
+    gnome.WindowSetTitlebar(win, hb)
+
+    root := gnome.BoxNew(gnome.OrientVertical, 6)
+    gnome.WidgetSetMarginAll(root, 12)
+    gnome.WindowSetChild(win, root)
+    testing.AssertTrue(int64(gnome.WindowGetChild(win)) == int64(root), "window child is root box")
+
+    // Buttons, icons, CSS classes.
+    btn := gnome.ButtonNew("Click")
+    testing.AssertEqualString("Click", gnome.ButtonGetLabel(btn), "button label")
+    gnome.ButtonSetLabel(btn, "Press")
+    testing.AssertEqualString("Press", gnome.ButtonGetLabel(btn), "button label set")
+    gnome.WidgetAddCssClass(btn, "suggested-action")
+    testing.AssertTrue(gnome.WidgetHasCssClass(btn, "suggested-action"), "css class added")
+    gnome.WidgetRemoveCssClass(btn, "suggested-action")
+    testing.AssertFalse(gnome.WidgetHasCssClass(btn, "suggested-action"), "css class removed")
+    gnome.WidgetSetTooltipText(btn, "a button")
+    gnome.BoxAppend(root, btn)
+    iconBtn := gnome.ButtonNewIcon("list-add-symbolic")
+    gnome.ButtonSetHasFrame(iconBtn, false)
+    gnome.HeaderBarPackEnd(hb, iconBtn)
+
+    // Labels — text, markup, alignment, ellipsize.
+    lbl := gnome.LabelNew("hello")
+    testing.AssertEqualString("hello", gnome.LabelGetText(lbl), "label text")
+    gnome.LabelSetText(lbl, "world")
+    testing.AssertEqualString("world", gnome.LabelGetText(lbl), "label set")
+    gnome.LabelSetMarkup(lbl, "<b>bold</b>")
+    gnome.LabelSetSelectable(lbl, true)
+    gnome.LabelSetWrap(lbl, true)
+    gnome.LabelSetXalign(lbl, 0.0)
+    gnome.LabelSetYalign(lbl, 0.5)
+    gnome.LabelSetEllipsize(lbl, gnome.EllipsizeEnd)
+    gnome.LabelSetLines(lbl, 2)
+    gnome.LabelSetJustify(lbl, gnome.JustifyCenter)
+    gnome.LabelSetMaxWidthChars(lbl, 40)
+    gnome.LabelSetWidthChars(lbl, 20)
+    gnome.BoxAppend(root, lbl)
+
+    // Entries — text round-trip, placeholder, password mode, icons.
+    entry := gnome.EntryNew()
+    gnome.EntrySetPlaceholder(entry, "type here")
+    gnome.EntrySetText(entry, "abc")
+    testing.AssertEqualString("abc", gnome.EntryGetText(entry), "entry text round-trip")
+    gnome.EntrySetMaxLength(entry, 50)
+    gnome.EntrySetVisibility(entry, false)
+    testing.AssertFalse(gnome.EntryGetVisibility(entry), "entry hidden")
+    gnome.EntrySetVisibility(entry, true)
+    gnome.EntrySetInputPurpose(entry, gnome.InputFreeForm)
+    gnome.EntrySetIcon(entry, gnome.EntryIconSecondary, "edit-clear-symbolic")
+    gnome.EntrySetIconTooltip(entry, gnome.EntryIconSecondary, "clear")
+    gnome.EntrySetProgressFraction(entry, 0.5)
+    gnome.EntrySetActivatesDefault(entry, true)
+    gnome.EntrySetEditable(entry, true)
+    gnome.EntrySetWidthChars(entry, 24)
+    gnome.EntrySetMaxWidthChars(entry, 32)
+    gnome.BoxAppend(root, entry)
+
+    se := gnome.SearchEntryNew()
+    gnome.SearchEntrySetPlaceholder(se, "search")
+    gnome.SearchEntrySetDelay(se, 100)
+    gnome.BoxAppend(root, se)
+
+    // Switch + check button states.
+    sw := gnome.SwitchNew()
+    gnome.SwitchSetActive(sw, true)
+    testing.AssertTrue(gnome.SwitchGetActive(sw), "switch on")
+    gnome.SwitchSetActive(sw, false)
+    testing.AssertFalse(gnome.SwitchGetActive(sw), "switch off")
+    gnome.BoxAppend(root, sw)
+
+    cb1 := gnome.CheckButtonNew("opt A")
+    cb2 := gnome.CheckButtonNew("opt B")
+    gnome.CheckButtonSetGroup(cb2, cb1)
+    gnome.CheckButtonSetActive(cb1, true)
+    testing.AssertTrue(gnome.CheckButtonGetActive(cb1), "check on")
+    gnome.CheckButtonSetActive(cb2, true)
+    testing.AssertFalse(gnome.CheckButtonGetActive(cb1), "radio exclusivity")
+    gnome.CheckButtonSetLabel(cb1, "opt A2")
+    testing.AssertEqualString("opt A2", gnome.CheckButtonGetLabel(cb1), "check label")
+    gnome.BoxAppend(root, cb1)
+    gnome.BoxAppend(root, cb2)
+
+    // Spin button + scale values.
+    spin := gnome.SpinButtonNew(0.0, 100.0, 1.0)
+    gnome.SpinButtonSetValue(spin, 42.0)
+    testing.AssertEqualFloat(42.0, gnome.SpinButtonGetValue(spin), "spin value")
+    testing.AssertEqualInt(42, gnome.SpinButtonGetValueInt(spin), "spin int")
+    gnome.SpinButtonSetDigits(spin, 2)
+    gnome.SpinButtonSetIncrements(spin, 0.5, 5.0)
+    gnome.SpinButtonSetRange(spin, -10.0, 200.0)
+    gnome.SpinButtonSetNumeric(spin, true)
+    gnome.SpinButtonSetWrap(spin, true)
+    gnome.BoxAppend(root, spin)
+
+    scale := gnome.ScaleNew(gnome.OrientHorizontal, 0.0, 10.0, 1.0)
+    gnome.ScaleSetValue(scale, 7.0)
+    testing.AssertEqualFloat(7.0, gnome.ScaleGetValue(scale), "scale value")
+    gnome.ScaleSetDrawValue(scale, true)
+    gnome.ScaleSetValuePos(scale, gnome.PosTop)
+    gnome.ScaleSetDigits(scale, 1)
+    gnome.ScaleAddMark(scale, 5.0, gnome.PosBottom, "mid")
+    gnome.BoxAppend(root, scale)
+
+    // Progress bar + spinner.
+    pb := gnome.ProgressBarNew()
+    gnome.ProgressBarSetFraction(pb, 0.75)
+    testing.AssertEqualFloat(0.75, gnome.ProgressBarGetFraction(pb), "progress fraction")
+    gnome.ProgressBarSetText(pb, "75%")
+    gnome.ProgressBarSetShowText(pb, true)
+    gnome.ProgressBarPulse(pb)
+    gnome.ProgressBarSetPulseStep(pb, 0.1)
+    gnome.BoxAppend(root, pb)
+
+    sp := gnome.SpinnerNew()
+    gnome.SpinnerStart(sp)
+    testing.AssertTrue(gnome.SpinnerGetSpinning(sp), "spinner on")
+    gnome.SpinnerStop(sp)
+    testing.AssertFalse(gnome.SpinnerGetSpinning(sp), "spinner off")
+    gnome.BoxAppend(root, sp)
+
+    // List box with rows.
+    listb := gnome.ListBoxNew()
+    gnome.ListBoxSetSelectionMode(listb, gnome.SelectionBrowse)
+    gnome.ListBoxSetSingleClick(listb, true)
+    gnome.ListBoxSetShowSeparators(listb, true)
+    r1 := gnome.ListBoxRowNew()
+    gnome.ListBoxRowSetChild(r1, gnome.LabelNew("row 1"))
+    r2 := gnome.ListBoxRowNew()
+    gnome.ListBoxRowSetChild(r2, gnome.LabelNew("row 2"))
+    gnome.ListBoxAppend(listb, r1)
+    gnome.ListBoxAppend(listb, r2)
+    testing.AssertEqualInt(0, gnome.ListBoxRowGetIndex(r1), "row index 0")
+    testing.AssertEqualInt(1, gnome.ListBoxRowGetIndex(r2), "row index 1")
+    gnome.ListBoxSelectRow(listb, r2)
+    testing.AssertTrue(int64(gnome.ListBoxGetSelectedRow(listb)) == int64(r2), "selected row")
+    gnome.ListBoxUnselectAll(listb)
+    testing.AssertTrue(int64(gnome.ListBoxGetRowAtIndex(listb, 0)) == int64(r1), "row at index")
+    gnome.BoxAppend(root, listb)
+
+    // Drop-down from strings + selection.
+    dd := gnome.DropDownFromStrings([]string{"red", "green", "blue"})
+    gnome.DropDownSetSelected(dd, 1)
+    testing.AssertEqualInt(1, gnome.DropDownGetSelected(dd), "dropdown selected")
+    testing.AssertEqualString("green", gnome.DropDownGetSelectedText(dd), "dropdown text")
+    gnome.DropDownSetEnableSearch(dd, true)
+    gnome.BoxAppend(root, dd)
+
+    sl := gnome.StringListNew([]string{"a", "b"})
+    gnome.StringListAppend(sl, "c")
+    testing.AssertEqualString("b", gnome.StringListGetString(sl, 1), "stringlist get")
+    gnome.StringListRemove(sl, 0)
+    dd2 := gnome.DropDownNew(sl)
+    gnome.BoxAppend(root, dd2)
+    // keep sl alive: gtk_drop_down popup iterates the model at dispose
+
+    // Text view + buffer.
+    tv := gnome.TextViewNew()
+    gnome.TextViewSetMonospace(tv, true)
+    gnome.TextViewSetMargins(tv, 8)
+    gnome.TextViewSetWrapMode(tv, gnome.WrapWord)
+    gnome.TextViewSetEditable(tv, true)
+    gnome.TextViewSetCursorVisible(tv, true)
+    gnome.TextViewSetJustification(tv, gnome.JustifyLeft)
+    gnome.TextViewSetAcceptsTab(tv, false)
+    buf := gnome.TextViewGetBuffer(tv)
+    gnome.TextBufferSetText(buf, "line1\nline2")
+    testing.AssertEqualString("line1\nline2", gnome.TextBufferGetText(buf), "buffer round-trip")
+    testing.AssertEqualInt(11, gnome.TextBufferCharCount(buf), "buffer chars")
+    testing.AssertEqualInt(2, gnome.TextBufferLineCount(buf), "buffer lines")
+    gnome.TextBufferAppend(buf, "\nline3")
+    testing.AssertEqualInt(3, gnome.TextBufferLineCount(buf), "buffer append")
+    gnome.TextBufferClear(buf)
+    testing.AssertEqualInt(0, gnome.TextBufferCharCount(buf), "buffer clear")
+    scw := gnome.ScrolledWindowNew()
+    gnome.ScrolledWindowSetChild(scw, tv)
+    gnome.ScrolledWindowSetPolicy(scw, gnome.PolicyAutomatic, gnome.PolicyAutomatic)
+    gnome.ScrolledWindowSetMinHeight(scw, 80)
+    gnome.ScrolledWindowSetHasFrame(scw, true)
+    gnome.BoxAppend(root, scw)
+
+    // Images, separator, paned, stack, grid, frame, centerbox.
+    img := gnome.ImageNew("document-open-symbolic")
+    gnome.ImageSetPixelSize(img, 24)
+    gnome.ImageSetIconSize(img, gnome.IconSizeNormal)
+    gnome.BoxAppend(root, img)
+    gnome.BoxAppend(root, gnome.SeparatorNew(gnome.OrientHorizontal))
+
+    paned := gnome.PanedNew(gnome.OrientHorizontal)
+    gnome.PanedSetStartChild(paned, gnome.LabelNew("left"))
+    gnome.PanedSetEndChild(paned, gnome.LabelNew("right"))
+    gnome.PanedSetPosition(paned, 100)
+    gnome.PanedSetResizeStart(paned, true)
+    gnome.PanedSetShrinkEnd(paned, false)
+    gnome.BoxAppend(root, paned)
+
+    stack := gnome.StackNew()
+    gnome.StackAddNamed(stack, gnome.LabelNew("p1"), "page1")
+    gnome.StackAddTitled(stack, gnome.LabelNew("p2"), "page2", "Page Two")
+    gnome.StackSetVisibleName(stack, "page2")
+    testing.AssertEqualString("page2", gnome.StackGetVisibleName(stack), "stack visible")
+    gnome.StackSetTransition(stack, gnome.StackTransitionSlideLeftRight)
+    gnome.StackSetTransitionDuration(stack, 200)
+    gnome.BoxAppend(root, stack)
+
+    grid := gnome.GridNew()
+    gnome.GridAttach(grid, gnome.LabelNew("g00"), 0, 0, 1, 1)
+    gnome.GridAttach(grid, gnome.LabelNew("g11"), 1, 1, 1, 1)
+    gnome.GridSetRowSpacing(grid, 4)
+    gnome.GridSetColumnSpacing(grid, 4)
+    gnome.GridSetColumnHomogeneous(grid, true)
+    gnome.BoxAppend(root, grid)
+
+    frame := gnome.FrameNew("grouped")
+    gnome.FrameSetChild(frame, gnome.LabelNew("inside"))
+    gnome.FrameSetLabelAlign(frame, 0.5)
+    gnome.BoxAppend(root, frame)
+
+    cbox := gnome.CenterBoxNew()
+    gnome.CenterBoxSetStart(cbox, gnome.LabelNew("L"))
+    gnome.CenterBoxSetCenter(cbox, gnome.LabelNew("C"))
+    gnome.CenterBoxSetEnd(cbox, gnome.LabelNew("R"))
+    gnome.BoxAppend(root, cbox)
+
+    // Menu button + actions on the window.
+    mb := gnome.MenuButtonNew()
+    gnome.MenuButtonSetIconName(mb, "open-menu-symbolic")
+    menu := gnome.MenuNew()
+    gnome.MenuAppend(menu, "_Preferences", "app.preferences")
+    gnome.MenuAppend(menu, "_Quit", "app.quit")
+    gnome.MenuButtonSetModel(mb, menu)
+    gnome.HeaderBarPackEnd(hb, mb)
+    gnome.Unref(menu)
+
+    quitAct := gnome.SimpleActionNew("quit")
+    id := gnome.SignalArg(quitAct, "activate", onTestAction)
+    testing.AssertTrue(id > int64(0), "action signal id")
+    grp := gnome.ActionGroupNew()
+    gnome.ActionAdd(grp, quitAct)
+    gnome.WidgetInsertActionGroup(win, "win", grp)
+    testing.AssertTrue(gnome.WidgetActivateAction(btn, "win.quit"), "action activates through widget")
+    testing.AssertFalse(gnome.WidgetActivateAction(btn, "win.nosuch"), "missing action returns false")
+    testing.AssertTrue(actionTestFired == 1, "Skink callback invoked by GTK")
+    gnome.Unref(quitAct)
+
+    // Widget flags round-trips.
+    gnome.WidgetSetSensitive(btn, false)
+    testing.AssertFalse(gnome.WidgetGetSensitive(btn), "insensitive")
+    gnome.WidgetSetSensitive(btn, true)
+    gnome.WidgetSetHexpand(btn, true)
+    testing.AssertTrue(gnome.WidgetGetHexpand(btn), "hexpand")
+    gnome.WidgetSetVexpand(btn, true)
+    testing.AssertTrue(gnome.WidgetGetVexpand(btn), "vexpand")
+    gnome.WidgetSetHalign(btn, gnome.AlignFill)
+    gnome.WidgetSetValign(btn, gnome.AlignCenter)
+    gnome.WidgetSetSizeRequest(btn, 100, 40)
+    gnome.WidgetSetName(btn, "primary-btn")
+    gnome.WidgetSetCanFocus(btn, true)
+    gnome.WidgetSetFocusOnClick(btn, true)
+    gnome.WidgetSetOpacity(btn, 0.9)
+    gnome.WidgetSetCursor(btn, "pointer")
+
+    // Window flags.
+    gnome.WindowSetResizable(win, true)
+    gnome.WindowSetDecorated(win, true)
+    gnome.WindowSetDeletable(win, true)
+    gnome.WindowSetHideOnClose(win, true)
+    testing.AssertFalse(gnome.WindowIsMaximized(win), "not maximized")
+    testing.AssertFalse(gnome.WindowIsFullscreen(win), "not fullscreen")
+    testing.AssertFalse(gnome.WidgetGetVisible(win), "window not yet visible")
+    gnome.WidgetSetVisible(win, true)
+    testing.AssertTrue(gnome.WidgetGetVisible(win), "window visible")
+
+    gnome.WindowDestroy(win)
+}
+
+// actionTestFired is set by onTestAction to prove GTK invoked the
+// Skink callback through the g_signal_connect_data trampoline.
+var actionTestFired = 0
+
+// onTestAction is the Signal3 test's action callback — the GTK side
+// calls it via gtk_widget_activate_action_variant("win.quit").
+fn onTestAction(param: string, act: string) {
+    actionTestFired = 1
+}
+
+// TestTimeoutIdle verifies GLib source registration returns ids that
+// can be removed — display-free since g_timeout_add only needs a
+// main context.
+pub fn TestTimeoutIdle() {
+    id := gnome.TimeoutAdd(60000, onTestTimeout)
+    testing.AssertTrue(id > 0, "timeout source id")
+    testing.AssertTrue(gnome.SourceRemove(id), "timeout removed")
+    iid := gnome.IdleAdd(onTestTimeout)
+    testing.AssertTrue(iid > 0, "idle source id")
+    gnome.SourceRemove(iid)
+}
+
+// onTestTimeout is the main-loop source test's callback.
+fn onTestTimeout() -> int {
+    return 0
+}

@@ -1,0 +1,166 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    skink-gnome/demo/hello.skink
+// Purpose: Demo GNOME application: an AdwApplicationWindow with a
+//          header bar, menu with actions and shortcuts, a counter
+//          button that pops toasts, a switch row toggling dark mode,
+//          and an alert dialog — the standard modern GNOME app shape.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+module main
+
+import "gnome"
+import "adwaita"
+
+// App state shared with signal callbacks. Since Skink fn callbacks
+// carry no closures, globals coordinate the demo's small state.
+var gOverlay: string = ""
+var gWindow: string = ""
+var gCount = 0
+
+// onActivate builds the UI when the app starts.
+fn onActivate(app: string) {
+    gWindow = adwaita.ApplicationWindowNew(app)
+    gnome.WindowSetTitle(gWindow, "Skink GNOME Demo")
+    gnome.WindowSetDefaultSize(gWindow, 480, 360)
+
+    view := adwaita.ToolbarViewNew()
+
+    // Header bar with a hamburger menu at the end.
+    hb := gnome.HeaderBarNew()
+    wt := adwaita.WindowTitleNew("Skink GNOME Demo", "GTK4 + libadwaita, no C")
+    gnome.HeaderBarSetTitleWidget(hb, wt)
+    menuBtn := gnome.MenuButtonNew()
+    gnome.MenuButtonSetIconName(menuBtn, "open-menu-symbolic")
+    menu := gnome.MenuNew()
+    gnome.MenuAppend(menu, "_About", "app.about")
+    gnome.MenuAppend(menu, "_Quit", "app.quit")
+    gnome.MenuButtonSetModel(menuBtn, menu)
+    gnome.HeaderBarPackEnd(hb, menuBtn)
+    gnome.Unref(menu)
+    adwaita.ToolbarViewAddTopBar(view, hb)
+
+    // Toast overlay wraps all content.
+    gOverlay = adwaita.ToastOverlayNew()
+    adwaita.ToolbarViewSetContent(view, gOverlay)
+
+    content := gnome.BoxNew(gnome.OrientVertical, 12)
+    gnome.WidgetSetMarginAll(content, 18)
+    gnome.BoxAppend(gOverlay, content)
+
+    // Counter button — shows a toast per click.
+    btn := gnome.ButtonNew("Click me")
+    gnome.WidgetAddCssClass(btn, "suggested-action")
+    gnome.WidgetAddCssClass(btn, "pill")
+    gnome.Signal(btn, "clicked", onClick)
+    gnome.BoxAppend(content, btn)
+
+    // Dark-mode toggle via the style manager.
+    grp := adwaita.PreferencesGroupNew()
+    adwaita.PreferencesGroupSetTitle(grp, "Appearance")
+    row := adwaita.SwitchRowNew()
+    adwaita.RowSetTitle(row, "Dark mode")
+    adwaita.RowSetIconName(row, "weather-clear-night-symbolic")
+    gnome.Signal(row, "notify::active", onDarkToggle)
+    adwaita.PreferencesGroupAdd(grp, row)
+    gnome.BoxAppend(content, grp)
+
+    // A delete button that raises a destructive alert dialog.
+    del := gnome.ButtonNew("Delete everything")
+    gnome.WidgetAddCssClass(del, "destructive-action")
+    gnome.Signal(del, "clicked", onDelete)
+    gnome.BoxAppend(content, del)
+
+    adwaita.WindowSetContent(gWindow, view)
+    gnome.WindowPresent(gWindow)
+}
+
+// onClick bumps the counter and pops a toast.
+fn onClick(btn: string) {
+    gCount = gCount + 1
+    toast := adwaita.ToastNew("Clicked!")
+    adwaita.ToastSetTimeout(toast, 2)
+    adwaita.ToastOverlayAdd(gOverlay, toast)
+}
+
+// onDarkToggle switches the app's color scheme with the row.
+fn onDarkToggle(row: string) {
+    sm := adwaita.StyleManager()
+    if adwaita.SwitchRowGetActive(row) {
+        adwaita.StyleSetColorScheme(sm, adwaita.ColorSchemeForceDark)
+    } else {
+        adwaita.StyleSetColorScheme(sm, adwaita.ColorSchemeDefault)
+    }
+}
+
+// onDelete presents a destructive confirmation dialog.
+fn onDelete(btn: string) {
+    dlg := adwaita.AlertDialogNew("Delete everything?", "This action cannot be undone.")
+    adwaita.AlertDialogAddResponse(dlg, "cancel", "Cancel")
+    adwaita.AlertDialogAddResponse(dlg, "delete", "Delete")
+    adwaita.AlertDialogSetResponseAppearance(dlg, "delete", adwaita.ResponseDestructive)
+    adwaita.AlertDialogSetDefaultResponse(dlg, "cancel")
+    adwaita.AlertDialogSetCloseResponse(dlg, "cancel")
+    adwaita.AlertDialogChoose(dlg, gWindow, onDeleteResponse)
+}
+
+// onDeleteResponse reports the dialog result via toast.
+fn onDeleteResponse(result: string, dlg: string) {
+    resp := adwaita.AlertDialogChooseFinish(dlg, result)
+    t := adwaita.ToastNew("Response: " + resp)
+    adwaita.ToastOverlayAdd(gOverlay, t)
+}
+
+// onAbout presents the about dialog.
+fn onAbout(param: string, act: string) {
+    about := adwaita.AboutDialogNew()
+    adwaita.AboutSetAppName(about, "Skink GNOME Demo")
+    adwaita.AboutSetDeveloperName(about, "Mark Oxley")
+    adwaita.AboutSetVersion(about, "1.0")
+    adwaita.AboutSetComments(about, "A native GNOME app written in pure Skink.")
+    adwaita.AboutSetLicenseType(about, adwaita.LicenseApache20)
+    adwaita.DialogPresent(about, gWindow)
+}
+
+// onQuit exits the application (also bound to Ctrl+Q).
+fn onQuit(param: string, act: string) {
+    gnome.ApplicationQuit(gnome.ApplicationGetDefault())
+}
+
+// onStartup registers actions and accelerators before activate.
+fn onStartup(app: string) {
+    about := gnome.SimpleActionNew("about")
+    gnome.SignalArg(about, "activate", onAbout)
+    gnome.ActionAdd(app, about)
+
+    quit := gnome.SimpleActionNew("quit")
+    gnome.SignalArg(quit, "activate", onQuit)
+    gnome.ActionAdd(app, quit)
+
+    gnome.ApplicationSetAccels(app, "app.quit", []string{"<Control>q"})
+}
+
+// main creates the AdwApplication and runs the main loop.
+fn main() -> int {
+    app := adwaita.ApplicationNew("com.example.SkinkGnomeDemo")
+    gnome.Signal(app, "activate", onActivate)
+    gnome.Signal(app, "startup", onStartup)
+    return gnome.ApplicationRun(app)
+}

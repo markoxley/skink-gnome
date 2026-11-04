@@ -1,0 +1,2357 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    skink-gnome/gnome.skink
+// Purpose: GTK 4 + GLib/GIO bindings for building native GNOME
+//          applications in pure Skink. Covers the application
+//          lifecycle (GtkApplication/GApplication), signals, the
+//          common widget set (windows, header bars, boxes, grids,
+//          stacks, entries, switches, lists, dropdowns, text views,
+//          menus and GActions), GLib main-loop helpers, and the
+//          clipboard.
+//
+//          All GObject instances are opaque handles (Skink `string` /
+//          i8*). Widgets are floating-reference counted by GTK — a
+//          widget added to a container is owned by it, and destroying
+//          the top-level window releases the whole tree, so typical
+//          code needs no manual unref. Unref is exposed for objects
+//          you keep a reference on (GMenu models, GSimpleActions).
+//
+//          Signals: GObject signal handlers are Skink functions passed
+//          through g_signal_connect_data. Skink fn values are closure
+//          handles — pointers to a block whose first field is the code
+//          address — so the code pointer is extracted and registered as
+//          the GCallback. GTK calls it as fn(instance, args..., data):
+//          the instance fills Skink's hidden env argument, signal args
+//          fill middle params, and the emitter object we pass as
+//          user_data fills the last param. Signal covers void(emitter)
+//          signals, SignalArg adds one parameter, SignalBool/
+//          SignalBoolArg cover gboolean-returning handlers such as
+//          close-request and state-set. Handlers must be top-level
+//          (non-capturing) fns.
+//
+//          gboolean, gint and other C scalar types map to Skink int;
+//          gdouble maps to float. Boolean getters return int and are
+//          wrapped to bool by the pub functions below.
+//
+//          The module is pure Skink — no C shim — and links against
+//          libgtk-4 via the [link] section of skink.toml.
+//
+// Example usage:
+//
+//   import "mod/markoxley/skink-gnome"
+//
+//   fn onActivate(app: string, data: string) {
+//       win := gnome.ApplicationWindowNew(app)
+//       gnome.WindowSetTitle(win, "Hello GNOME")
+//       gnome.WindowPresent(win)
+//   }
+//
+//   fn main() -> int {
+//       app := gnome.ApplicationNew("com.example.Hello")
+//       gnome.Signal(app, "activate", onActivate)
+//       return gnome.ApplicationRun(app)
+//   }
+//
+// Author:  Mark Oxley
+// Created: 2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+module gnome
+
+import "std/libc"
+import "std/str"
+
+// --- GTK / GLib externs ---
+//
+// All handles are `string` (i8*). gboolean is declared int; the pub
+// wrappers convert to/from Skink bool. Functions returning borrowed
+// const char* are copied into Skink-owned memory by dup() before
+// returning to keep ownership semantics uniform.
+
+// init + version
+extern fn gtk_init()
+extern fn gtk_init_check() -> int
+extern fn gtk_get_major_version() -> int
+extern fn gtk_get_minor_version() -> int
+extern fn gtk_get_micro_version() -> int
+
+// application
+extern fn gtk_application_new(id: string, flags: int) -> string
+extern fn gtk_application_set_accels_for_action(app: string, actionName: string, accels: string)
+extern fn g_application_run(app: string, argc: int, argv: string) -> int
+extern fn g_application_quit(app: string)
+extern fn g_application_get_default() -> string
+extern fn g_application_id_is_valid(id: string) -> int
+extern fn g_application_hold(app: string)
+extern fn g_application_release(app: string)
+
+// signals + objects
+extern fn g_signal_connect_data(instance: string, sig: string, cb: string, data: string, destroy: string, flags: int) -> int64
+extern fn g_signal_handler_disconnect(instance: string, id: int64)
+extern fn g_object_unref(obj: string)
+extern fn g_action_map_add_action(actionMap: string, actionName: string)
+extern fn g_simple_action_new(name: string, paramType: string) -> string
+extern fn g_simple_action_set_enabled(actionName: string, enabled: int)
+extern fn g_simple_action_group_new() -> string
+extern fn g_simple_action_group_lookup(grp: string, name: string) -> string
+extern fn gtk_widget_insert_action_group(widget: string, name: string, grp: string)
+extern fn gtk_widget_activate_action_variant(widget: string, name: string, args: string) -> int
+extern fn g_free(ptr: string)
+
+// main loop
+extern fn g_timeout_add(ms: int, cb: string, data: string) -> int
+extern fn g_idle_add(cb: string, data: string) -> int
+extern fn g_source_remove(id: int) -> int
+
+// clipboard
+extern fn gtk_widget_get_clipboard(w: string) -> string
+extern fn gdk_clipboard_set_text(cb: string, text: string)
+
+// widget base
+extern fn gtk_widget_set_visible(w: string, v: int)
+extern fn gtk_widget_get_visible(w: string) -> int
+extern fn gtk_widget_set_hexpand(w: string, v: int)
+extern fn gtk_widget_get_hexpand(w: string) -> int
+extern fn gtk_widget_set_vexpand(w: string, v: int)
+extern fn gtk_widget_get_vexpand(w: string) -> int
+extern fn gtk_widget_set_halign(w: string, a: int)
+extern fn gtk_widget_set_valign(w: string, a: int)
+extern fn gtk_widget_set_margin_top(w: string, m: int)
+extern fn gtk_widget_set_margin_bottom(w: string, m: int)
+extern fn gtk_widget_set_margin_start(w: string, m: int)
+extern fn gtk_widget_set_margin_end(w: string, m: int)
+extern fn gtk_widget_set_size_request(w: string, width: int, height: int)
+extern fn gtk_widget_set_sensitive(w: string, s: int)
+extern fn gtk_widget_get_sensitive(w: string) -> int
+extern fn gtk_widget_set_tooltip_text(w: string, t: string)
+extern fn gtk_widget_grab_focus(w: string) -> int
+extern fn gtk_widget_add_css_class(w: string, c: string)
+extern fn gtk_widget_remove_css_class(w: string, c: string)
+extern fn gtk_widget_has_css_class(w: string, c: string) -> int
+extern fn gtk_widget_set_opacity(w: string, o: float)
+extern fn gtk_widget_set_name(w: string, n: string)
+extern fn gtk_widget_set_can_focus(w: string, c: int)
+extern fn gtk_widget_set_focus_on_click(w: string, c: int)
+extern fn gtk_widget_get_parent(w: string) -> string
+extern fn gtk_widget_set_cursor_from_name(w: string, name: string)
+
+// window
+extern fn gtk_application_window_new(app: string) -> string
+extern fn gtk_window_new() -> string
+extern fn gtk_window_set_title(w: string, t: string)
+extern fn gtk_window_get_title(w: string) -> string
+extern fn gtk_window_set_default_size(w: string, width: int, height: int)
+extern fn gtk_window_set_child(w: string, c: string)
+extern fn gtk_window_get_child(w: string) -> string
+extern fn gtk_window_set_titlebar(w: string, tb: string)
+extern fn gtk_window_present(w: string)
+extern fn gtk_window_close(w: string)
+extern fn gtk_window_destroy(w: string)
+extern fn gtk_window_set_resizable(w: string, r: int)
+extern fn gtk_window_set_modal(w: string, m: int)
+extern fn gtk_window_set_decorated(w: string, d: int)
+extern fn gtk_window_set_hide_on_close(w: string, h: int)
+extern fn gtk_window_set_deletable(w: string, d: int)
+extern fn gtk_window_set_transient_for(w: string, parent: string)
+extern fn gtk_window_set_application(w: string, app: string)
+extern fn gtk_window_maximize(w: string)
+extern fn gtk_window_unmaximize(w: string)
+extern fn gtk_window_fullscreen(w: string)
+extern fn gtk_window_unfullscreen(w: string)
+extern fn gtk_window_is_maximized(w: string) -> int
+extern fn gtk_window_is_fullscreen(w: string) -> int
+extern fn gtk_window_set_default_widget(w: string, widget: string)
+extern fn gtk_window_set_focus(w: string, widget: string)
+
+// header bar
+extern fn gtk_header_bar_new() -> string
+extern fn gtk_header_bar_pack_start(hb: string, w: string)
+extern fn gtk_header_bar_pack_end(hb: string, w: string)
+extern fn gtk_header_bar_remove(hb: string, w: string)
+extern fn gtk_header_bar_set_show_title_buttons(hb: string, s: int)
+extern fn gtk_header_bar_set_decoration_layout(hb: string, layout: string)
+extern fn gtk_header_bar_set_title_widget(hb: string, w: string)
+
+// box / grid / stack / frame / scrolled / paned / centerbox / separator
+extern fn gtk_box_new(orientation: int, spacing: int) -> string
+extern fn gtk_box_append(b: string, child: string)
+extern fn gtk_box_prepend(b: string, child: string)
+extern fn gtk_box_remove(b: string, child: string)
+extern fn gtk_box_insert_child_after(b: string, child: string, sibling: string)
+extern fn gtk_box_set_spacing(b: string, s: int)
+extern fn gtk_box_get_spacing(b: string) -> int
+extern fn gtk_box_set_homogeneous(b: string, h: int)
+
+extern fn gtk_grid_new() -> string
+extern fn gtk_grid_attach(g: string, child: string, col: int, row: int, w: int, h: int)
+extern fn gtk_grid_set_row_spacing(g: string, s: int)
+extern fn gtk_grid_set_column_spacing(g: string, s: int)
+extern fn gtk_grid_set_row_homogeneous(g: string, h: int)
+extern fn gtk_grid_set_column_homogeneous(g: string, h: int)
+
+extern fn gtk_stack_new() -> string
+extern fn gtk_stack_add_named(s: string, child: string, name: string) -> string
+extern fn gtk_stack_add_titled(s: string, child: string, name: string, title: string) -> string
+extern fn gtk_stack_remove(s: string, child: string)
+extern fn gtk_stack_set_visible_child_name(s: string, name: string)
+extern fn gtk_stack_get_visible_child_name(s: string) -> string
+extern fn gtk_stack_set_transition_type(s: string, t: int)
+extern fn gtk_stack_set_transition_duration(s: string, ms: int)
+extern fn gtk_stack_set_hhomogeneous(s: string, h: int)
+extern fn gtk_stack_set_vhomogeneous(s: string, h: int)
+
+extern fn gtk_frame_new(label: string) -> string
+extern fn gtk_frame_set_child(f: string, c: string)
+extern fn gtk_frame_set_label_align(f: string, a: float)
+
+extern fn gtk_scrolled_window_new() -> string
+extern fn gtk_scrolled_window_set_child(s: string, c: string)
+extern fn gtk_scrolled_window_set_policy(s: string, h: int, v: int)
+extern fn gtk_scrolled_window_set_min_content_width(s: string, w: int)
+extern fn gtk_scrolled_window_set_min_content_height(s: string, h: int)
+extern fn gtk_scrolled_window_set_max_content_width(s: string, w: int)
+extern fn gtk_scrolled_window_set_max_content_height(s: string, h: int)
+extern fn gtk_scrolled_window_set_propagate_natural_width(s: string, p: int)
+extern fn gtk_scrolled_window_set_propagate_natural_height(s: string, p: int)
+extern fn gtk_scrolled_window_set_has_frame(s: string, f: int)
+
+extern fn gtk_paned_new(orientation: int) -> string
+extern fn gtk_paned_set_start_child(p: string, c: string)
+extern fn gtk_paned_set_end_child(p: string, c: string)
+extern fn gtk_paned_set_position(p: string, pos: int)
+extern fn gtk_paned_get_position(p: string) -> int
+extern fn gtk_paned_set_resize_start_child(p: string, r: int)
+extern fn gtk_paned_set_resize_end_child(p: string, r: int)
+extern fn gtk_paned_set_shrink_start_child(p: string, s: int)
+extern fn gtk_paned_set_shrink_end_child(p: string, s: int)
+
+extern fn gtk_center_box_new() -> string
+extern fn gtk_center_box_set_center_widget(b: string, w: string)
+extern fn gtk_center_box_set_start_widget(b: string, w: string)
+extern fn gtk_center_box_set_end_widget(b: string, w: string)
+
+extern fn gtk_separator_new(orientation: int) -> string
+
+// button
+extern fn gtk_button_new() -> string
+extern fn gtk_button_new_with_label(l: string) -> string
+extern fn gtk_button_new_from_icon_name(i: string) -> string
+extern fn gtk_button_set_label(b: string, l: string)
+extern fn gtk_button_get_label(b: string) -> string
+extern fn gtk_button_set_icon_name(b: string, i: string)
+extern fn gtk_button_set_child(b: string, c: string)
+extern fn gtk_button_set_has_frame(b: string, f: int)
+extern fn gtk_button_set_can_shrink(b: string, s: int)
+
+// label
+extern fn gtk_label_new(t: string) -> string
+extern fn gtk_label_set_text(l: string, t: string)
+extern fn gtk_label_get_text(l: string) -> string
+extern fn gtk_label_set_markup(l: string, m: string)
+extern fn gtk_label_set_markup_with_mnemonic(l: string, m: string)
+extern fn gtk_label_set_selectable(l: string, s: int)
+extern fn gtk_label_set_wrap(l: string, w: int)
+extern fn gtk_label_set_xalign(l: string, a: float)
+extern fn gtk_label_set_yalign(l: string, a: float)
+extern fn gtk_label_set_ellipsize(l: string, e: int)
+extern fn gtk_label_set_lines(l: string, n: int)
+extern fn gtk_label_set_justify(l: string, j: int)
+extern fn gtk_label_set_max_width_chars(l: string, n: int)
+extern fn gtk_label_set_width_chars(l: string, n: int)
+extern fn gtk_label_set_natural_wrap_mode(l: string, m: int)
+extern fn gtk_label_set_single_line_mode(l: string, s: int)
+
+// entry / editable / search
+extern fn gtk_entry_new() -> string
+extern fn gtk_editable_set_text(e: string, t: string)
+extern fn gtk_editable_get_text(e: string) -> string
+extern fn gtk_editable_set_editable(e: string, v: int)
+extern fn gtk_editable_get_editable(e: string) -> int
+extern fn gtk_editable_set_alignment(e: string, a: float)
+extern fn gtk_editable_set_max_width_chars(e: string, n: int)
+extern fn gtk_editable_set_width_chars(e: string, n: int)
+extern fn gtk_entry_set_placeholder_text(e: string, p: string)
+extern fn gtk_entry_set_max_length(e: string, n: int)
+extern fn gtk_entry_set_visibility(e: string, v: int)
+extern fn gtk_entry_get_visibility(e: string) -> int
+extern fn gtk_entry_set_input_purpose(e: string, p: int)
+extern fn gtk_entry_set_icon_from_icon_name(e: string, pos: int, icon: string)
+extern fn gtk_entry_set_icon_tooltip_text(e: string, pos: int, tip: string)
+extern fn gtk_entry_set_progress_fraction(e: string, f: float)
+extern fn gtk_entry_set_activates_default(e: string, a: int)
+extern fn gtk_entry_grab_focus_without_selecting(e: string) -> int
+extern fn gtk_search_entry_new() -> string
+extern fn gtk_search_entry_set_placeholder_text(e: string, p: string)
+extern fn gtk_search_entry_set_search_delay(e: string, ms: int)
+
+// switch / checkbutton (radio via SetGroup)
+extern fn gtk_switch_new() -> string
+extern fn gtk_switch_set_active(s: string, a: int)
+extern fn gtk_switch_get_active(s: string) -> int
+
+extern fn gtk_check_button_new() -> string
+extern fn gtk_check_button_new_with_label(l: string) -> string
+extern fn gtk_check_button_set_active(c: string, a: int)
+extern fn gtk_check_button_get_active(c: string) -> int
+extern fn gtk_check_button_set_label(c: string, l: string)
+extern fn gtk_check_button_get_label(c: string) -> string
+extern fn gtk_check_button_set_group(c: string, radioGroup: string)
+extern fn gtk_check_button_set_use_underline(c: string, u: int)
+
+// spin / scale / progress / spinner
+extern fn gtk_spin_button_new_with_range(min: float, max: float, step: float) -> string
+extern fn gtk_spin_button_get_value(s: string) -> float
+extern fn gtk_spin_button_get_value_as_int(s: string) -> int
+extern fn gtk_spin_button_set_value(s: string, v: float)
+extern fn gtk_spin_button_set_digits(s: string, d: int)
+extern fn gtk_spin_button_set_increments(s: string, step: float, page: float)
+extern fn gtk_spin_button_set_range(s: string, min: float, max: float)
+extern fn gtk_spin_button_set_numeric(s: string, n: int)
+extern fn gtk_spin_button_set_wrap(s: string, w: int)
+
+extern fn gtk_scale_new_with_range(o: int, min: float, max: float, step: float) -> string
+extern fn gtk_range_get_value(r: string) -> float
+extern fn gtk_range_set_value(r: string, v: float)
+extern fn gtk_range_set_inverted(r: string, i: int)
+extern fn gtk_scale_set_draw_value(s: string, d: int)
+extern fn gtk_scale_set_value_pos(s: string, p: int)
+extern fn gtk_scale_set_digits(s: string, d: int)
+extern fn gtk_scale_add_mark(s: string, v: float, pos: int, markup: string)
+
+extern fn gtk_progress_bar_new() -> string
+extern fn gtk_progress_bar_set_fraction(p: string, f: float)
+extern fn gtk_progress_bar_get_fraction(p: string) -> float
+extern fn gtk_progress_bar_pulse(p: string)
+extern fn gtk_progress_bar_set_pulse_step(p: string, f: float)
+extern fn gtk_progress_bar_set_text(p: string, t: string)
+extern fn gtk_progress_bar_set_show_text(p: string, s: int)
+extern fn gtk_progress_bar_set_inverted(p: string, i: int)
+
+extern fn gtk_spinner_new() -> string
+extern fn gtk_spinner_start(s: string)
+extern fn gtk_spinner_stop(s: string)
+extern fn gtk_spinner_set_spinning(s: string, v: int)
+extern fn gtk_spinner_get_spinning(s: string) -> int
+
+// list box
+extern fn gtk_list_box_new() -> string
+extern fn gtk_list_box_append(lb: string, child: string)
+extern fn gtk_list_box_prepend(lb: string, child: string)
+extern fn gtk_list_box_insert(lb: string, child: string, position: int)
+extern fn gtk_list_box_remove(lb: string, child: string)
+extern fn gtk_list_box_remove_all(lb: string)
+extern fn gtk_list_box_get_selected_row(lb: string) -> string
+extern fn gtk_list_box_select_row(lb: string, row: string)
+extern fn gtk_list_box_unselect_row(lb: string, row: string)
+extern fn gtk_list_box_unselect_all(lb: string)
+extern fn gtk_list_box_get_row_at_index(lb: string, index: int) -> string
+extern fn gtk_list_box_set_selection_mode(lb: string, mode: int)
+extern fn gtk_list_box_set_activate_on_single_click(lb: string, s: int)
+extern fn gtk_list_box_set_show_separators(lb: string, s: int)
+extern fn gtk_list_box_set_header_func(lb: string, f: string, data: string, destroy: string)
+extern fn gtk_list_box_row_new() -> string
+extern fn gtk_list_box_row_set_child(r: string, c: string)
+extern fn gtk_list_box_row_get_child(r: string) -> string
+extern fn gtk_list_box_row_get_index(r: string) -> int
+extern fn gtk_list_box_row_set_selectable(r: string, s: int)
+extern fn gtk_list_box_row_set_activatable(r: string, a: int)
+
+// dropdown + string list
+extern fn gtk_string_list_new(strings: string) -> string
+extern fn gtk_string_list_append(sl: string, s: string)
+extern fn gtk_string_list_remove(sl: string, position: int)
+extern fn gtk_string_list_get_string(sl: string, position: int) -> string
+extern fn gtk_drop_down_new(model: string, expression: string) -> string
+extern fn gtk_drop_down_new_from_strings(items: string) -> string
+extern fn gtk_drop_down_get_selected(dd: string) -> int
+extern fn gtk_drop_down_set_selected(dd: string, position: int)
+extern fn gtk_drop_down_get_selected_item(dd: string) -> string
+extern fn gtk_drop_down_set_enable_search(dd: string, e: int)
+extern fn gtk_drop_down_set_show_arrow(dd: string, s: int)
+extern fn gtk_string_object_get_string(obj: string) -> string
+
+// text view
+extern fn gtk_text_view_new() -> string
+extern fn gtk_text_view_get_buffer(tv: string) -> string
+extern fn gtk_text_buffer_set_text(b: string, t: string, len: int)
+extern fn gtk_text_buffer_get_bounds(b: string, start: *TextIter, end: *TextIter)
+extern fn gtk_text_buffer_get_text(b: string, start: *TextIter, end: *TextIter, hidden: int) -> string
+extern fn gtk_text_buffer_insert_at_cursor(b: string, t: string, len: int)
+extern fn gtk_text_buffer_get_char_count(b: string) -> int
+extern fn gtk_text_buffer_get_line_count(b: string) -> int
+extern fn gtk_text_buffer_delete(b: string, start: *TextIter, end: *TextIter)
+extern fn gtk_text_buffer_place_cursor(b: string, iter: *TextIter)
+extern fn gtk_text_buffer_get_iter_at_offset(b: string, iter: *TextIter, offset: int)
+extern fn gtk_text_view_set_monospace(tv: string, m: int)
+extern fn gtk_text_view_set_editable(tv: string, e: int)
+extern fn gtk_text_view_set_wrap_mode(tv: string, m: int)
+extern fn gtk_text_view_set_cursor_visible(tv: string, v: int)
+extern fn gtk_text_view_set_top_margin(tv: string, m: int)
+extern fn gtk_text_view_set_bottom_margin(tv: string, m: int)
+extern fn gtk_text_view_set_left_margin(tv: string, m: int)
+extern fn gtk_text_view_set_right_margin(tv: string, m: int)
+extern fn gtk_text_view_set_justification(tv: string, j: int)
+extern fn gtk_text_view_set_pixels_above_lines(tv: string, n: int)
+extern fn gtk_text_view_set_pixels_below_lines(tv: string, n: int)
+extern fn gtk_text_view_set_accepts_tab(tv: string, a: int)
+extern fn gtk_text_view_scroll_to_iter(tv: string, iter: *TextIter, margin: float, align: int, xalign: float, yalign: float) -> int
+
+// picture / image
+extern fn gtk_picture_new_for_filename(f: string) -> string
+extern fn gtk_picture_new() -> string
+extern fn gtk_picture_set_filename(p: string, f: string)
+extern fn gtk_picture_set_can_shrink(p: string, c: int)
+extern fn gtk_picture_set_content_fit(p: string, f: int)
+extern fn gtk_picture_set_alternative_text(p: string, t: string)
+extern fn gtk_image_new_from_icon_name(i: string) -> string
+extern fn gtk_image_new() -> string
+extern fn gtk_image_set_from_icon_name(i: string, name: string)
+extern fn gtk_image_set_pixel_size(i: string, size: int)
+extern fn gtk_image_set_icon_size(i: string, size: int)
+
+// menus + actions
+extern fn gtk_menu_button_new() -> string
+extern fn gtk_menu_button_set_menu_model(mb: string, m: string)
+extern fn gtk_menu_button_set_label(mb: string, l: string)
+extern fn gtk_menu_button_set_icon_name(mb: string, i: string)
+extern fn gtk_menu_button_set_always_show_arrow(mb: string, s: int)
+extern fn gtk_menu_button_set_direction(mb: string, d: int)
+extern fn g_menu_new() -> string
+extern fn g_menu_append(m: string, label: string, actionName: string)
+extern fn g_menu_prepend(m: string, label: string, actionName: string)
+extern fn g_menu_insert(m: string, pos: int, label: string, actionName: string)
+extern fn g_menu_append_section(m: string, label: string, section: string)
+extern fn g_menu_append_submenu(m: string, label: string, submenu: string)
+extern fn g_menu_remove(m: string, pos: int)
+extern fn g_menu_remove_all(m: string)
+
+// --- constants ---
+
+// GtkOrientation values.
+pub const OrientHorizontal = 0
+pub const OrientVertical = 1
+
+// GtkAlign values.
+pub const AlignFill = 0
+pub const AlignStart = 1
+pub const AlignEnd = 2
+pub const AlignCenter = 3
+pub const AlignBaselineFill = 4
+pub const AlignBaselineCenter = 5
+
+// GtkPolicyType values (scrolled windows).
+pub const PolicyAutomatic = 0
+pub const PolicyAlways = 1
+pub const PolicyNever = 2
+pub const PolicyExternal = 3
+
+// GtkStackTransitionType values.
+pub const StackTransitionNone = 0
+pub const StackTransitionCrossfade = 1
+pub const StackTransitionSlideRight = 2
+pub const StackTransitionSlideLeft = 3
+pub const StackTransitionSlideUp = 4
+pub const StackTransitionSlideDown = 5
+pub const StackTransitionSlideLeftRight = 6
+pub const StackTransitionSlideUpDown = 7
+pub const StackTransitionOverUp = 8
+pub const StackTransitionOverDown = 9
+pub const StackTransitionOverLeft = 10
+pub const StackTransitionOverRight = 11
+pub const StackTransitionRotateLeftRight = 22
+
+// GtkEntryIconPosition values.
+pub const EntryIconPrimary = 0
+pub const EntryIconSecondary = 1
+
+// GtkSelectionMode values (list boxes).
+pub const SelectionNone = 0
+pub const SelectionSingle = 1
+pub const SelectionBrowse = 2
+pub const SelectionMultiple = 3
+
+// GtkWrapMode values (text views).
+pub const WrapNone = 0
+pub const WrapChar = 1
+pub const WrapWord = 2
+pub const WrapWordChar = 3
+
+// GtkInputPurpose values (virtual-keyboard hints; Password/Pin also
+// imply non-visible text when combined with EntrySetVisibility).
+pub const InputFreeForm = 0
+pub const InputAlpha = 1
+pub const InputDigits = 2
+pub const InputNumber = 3
+pub const InputPhone = 4
+pub const InputUrl = 5
+pub const InputEmail = 6
+pub const InputName = 7
+pub const InputPassword = 8
+pub const InputPin = 9
+pub const InputTerminal = 10
+
+// GtkJustification values.
+pub const JustifyLeft = 0
+pub const JustifyRight = 1
+pub const JustifyCenter = 2
+pub const JustifyFill = 3
+
+// PangoEllipsizeMode values.
+pub const EllipsizeNone = 0
+pub const EllipsizeStart = 1
+pub const EllipsizeMiddle = 2
+pub const EllipsizeEnd = 3
+
+// GtkPositionType values (scale marks, value labels).
+pub const PosLeft = 0
+pub const PosRight = 1
+pub const PosTop = 2
+pub const PosBottom = 3
+
+// GtkContentFit values (pictures).
+pub const FitFill = 0
+pub const FitContain = 1
+pub const FitCover = 2
+pub const FitScaleDown = 3
+
+// GtkIconSize values.
+pub const IconSizeNormal = 0
+pub const IconSizeLarge = 1
+
+// GApplicationFlags values for ApplicationNewFlags.
+pub const AppFlagsNone = 0
+pub const AppFlagsIsService = 1
+pub const AppFlagsIsLauncher = 2
+pub const AppFlagsHandlesOpen = 4
+pub const AppFlagsHandlesCommandLine = 8
+pub const AppFlagsSendEnvironment = 16
+pub const AppFlagsNonUnique = 32
+pub const AppFlagsCanOverrideAppId = 64
+pub const AppFlagsAllowReplacement = 128
+pub const AppFlagsReplace = 256
+
+// GtkArrowType values (menu button direction).
+pub const ArrowUp = 0
+pub const ArrowDown = 1
+pub const ArrowLeft = 2
+pub const ArrowRight = 3
+pub const ArrowNone = 4
+
+// TextIter is a caller-allocated stand-in for GtkTextIter, matching
+// the C struct's exact 80-byte layout: gpointer d1, gpointer d2,
+// gint d3..d8, gpointer d9, gpointer d10, gint d11..d13, gpointer d14.
+// GTK writes a real iterator into it, so the size must be exact.
+pub struct TextIter {
+    d1: int64
+    d2: int64
+    d3: int
+    d4: int
+    d5: int
+    d6: int
+    d7: int
+    d8: int
+    d9: int64
+    d10: int64
+    d11: int
+    d12: int
+    d13: int
+    d14: int64
+}
+
+// --- internal helpers ---
+
+// b2i converts a Skink bool to a C gboolean int.
+fn b2i(b: bool) -> int {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+// nullp returns a genuine NULL pointer. Skink's "" literal is a pointer
+// to a NUL byte (non-NULL), so it cannot be passed where C expects NULL
+// — notably function-pointer parameters such as GClosureNotify, which
+// GTK calls unconditionally.
+fn nullp() -> string {
+    return string(int64(0))
+}
+
+// dup copies a GTK-owned const char* into Skink-managed memory so
+// callers receive an owned string regardless of the getter's
+// ownership rules. calloc zero-fills so the result is NUL-terminated
+// without an out-of-bounds index write.
+fn dup(s: string) -> string {
+    if int64(s) == 0 {
+        return ""
+    }
+    n := int(libc.strlen(s))
+    out := libc.calloc(n + 1, 1)
+    libc.memcpy(out, s, int64(n))
+    return out
+}
+
+// copyFree copies a gchar* the caller owns, frees the original with
+// g_free (g_malloc is malloc on glib, so free is equivalent), and
+// returns the Skink-owned copy.
+fn copyFree(s: string) -> string {
+    out := dup(s)
+    if int64(s) != 0 {
+        g_free(s)
+    }
+    return out
+}
+
+// cbPtr* extract the C-callable code pointer from a Skink function
+// value. Skink represents fn values as closure handles — i8* pointers
+// to a block whose first field is the code address — so two copies are
+// needed: &cb yields the handle, *handle yields the code pointer.
+// Skink forbids direct fn->int64 casts, hence memcpy byte moves.
+//
+// When C invokes the code pointer as `fn(instance, sigargs..., data)`,
+// the instance fills the hidden env argument (unused by non-capturing
+// Skink code), the signal's own args fill the middle params, and the
+// user_data we supply fills the last param. Callbacks must therefore
+// be top-level (non-capturing) fns.
+fn cbPtr0(cb: fn(string)) -> string {
+    var handle int64 = int64(0)
+    libc.memcpy(string(int64(&handle)), string(int64(&cb)), int64(8))
+    var code int64 = int64(0)
+    libc.memcpy(string(int64(&code)), string(handle), int64(8))
+    return string(code)
+}
+
+fn cbPtr1(cb: fn(string, string)) -> string {
+    var handle int64 = int64(0)
+    libc.memcpy(string(int64(&handle)), string(int64(&cb)), int64(8))
+    var code int64 = int64(0)
+    libc.memcpy(string(int64(&code)), string(handle), int64(8))
+    return string(code)
+}
+
+fn cbPtrBool0(cb: fn(string) -> int) -> string {
+    var handle int64 = int64(0)
+    libc.memcpy(string(int64(&handle)), string(int64(&cb)), int64(8))
+    var code int64 = int64(0)
+    libc.memcpy(string(int64(&code)), string(handle), int64(8))
+    return string(code)
+}
+
+fn cbPtrBool1(cb: fn(int, string) -> int) -> string {
+    var handle int64 = int64(0)
+    libc.memcpy(string(int64(&handle)), string(int64(&cb)), int64(8))
+    var code int64 = int64(0)
+    libc.memcpy(string(int64(&code)), string(handle), int64(8))
+    return string(code)
+}
+
+fn cbPtrIdle(cb: fn() -> int) -> string {
+    var handle int64 = int64(0)
+    libc.memcpy(string(int64(&handle)), string(int64(&cb)), int64(8))
+    var code int64 = int64(0)
+    libc.memcpy(string(int64(&code)), string(handle), int64(8))
+    return string(code)
+}
+
+// strArray builds a NULL-terminated char** from a Skink string slice —
+// the GStrv shape expected by g_application_run, gtk_string_list_new,
+// and friends.
+fn strArray(items: []string) -> string {
+    n := len(items)
+    buf := libc.calloc(n + 1, 8)
+    for i := 0; i < n; i = i + 1 {
+        // Copy via a local: slice literals carry cap=0 and &items[i]
+        // bounds-checks against capacity, not length.
+        s := items[i]
+        slot := string(int64(buf) + int64(i * 8))
+        libc.memcpy(slot, string(int64(&s)), int64(8))
+    }
+    return buf
+}
+
+// --- initialization & version ---
+
+// Init initializes GTK (gtk_init). Call before creating widgets when
+// not using ApplicationRun — applications typically don't need it
+// since GtkApplication initializes on activate. Panics are not raised;
+// GTK aborts on failure, matching upstream gtk_init semantics.
+pub fn Init() {
+    gtk_init()
+}
+
+// InitCheck initializes GTK and reports whether it succeeded — false
+// on headless systems without a display (no $WAYLAND_DISPLAY/$DISPLAY).
+// Prefer this in tests and tooling.
+pub fn InitCheck() -> bool {
+    return gtk_init_check() != 0
+}
+
+// Version returns the GTK version the module was linked against,
+// e.g. "4.24.1".
+pub fn Version() -> string {
+    return str.Concat(str.Concat(itoa(gtk_get_major_version()), str.Concat(".", str.Concat(itoa(gtk_get_minor_version()), str.Concat(".", itoa(gtk_get_micro_version()))))), "")
+}
+
+// MajorVersion returns the linked GTK major version (4).
+pub fn MajorVersion() -> int {
+    return gtk_get_major_version()
+}
+
+// MinorVersion returns the linked GTK minor version.
+pub fn MinorVersion() -> int {
+    return gtk_get_minor_version()
+}
+
+// MicroVersion returns the linked GTK micro version.
+pub fn MicroVersion() -> int {
+    return gtk_get_micro_version()
+}
+
+// itoa renders a small non-negative int — avoids pulling in strconv.
+fn itoa(v: int) -> string {
+    if v == 0 {
+        return "0"
+    }
+    out := ""
+    for v > 0 {
+        out = str.Concat(digitStr(v % 10), out)
+        v = v / 10
+    }
+    return out
+}
+
+// digitStr returns the ASCII digit for 0-9.
+fn digitStr(d: int) -> string {
+    return str.Substr("0123456789", d, 1)
+}
+
+// --- application ---
+
+// ApplicationNew creates a GtkApplication with the given application
+// ID in reverse-DNS form (e.g. "com.example.App") and no flags. The
+// ID must satisfy AppIdIsValid.
+pub fn ApplicationNew(id: string) -> string {
+    return gtk_application_new(id, AppFlagsNone)
+}
+
+// ApplicationNewFlags creates a GtkApplication with explicit
+// GApplicationFlags (AppFlags* constants).
+pub fn ApplicationNewFlags(id: string, flags: int) -> string {
+    return gtk_application_new(id, flags)
+}
+
+// AppIdIsValid reports whether id is a valid D-Bus/application ID:
+// non-empty, dot-separated alphanumeric elements.
+pub fn AppIdIsValid(id: string) -> bool {
+    return g_application_id_is_valid(id) != 0
+}
+
+// ApplicationRun runs the application's main loop with the process
+// arguments and returns its exit status. Connect the "activate"
+// (and optionally "startup") signal first — the handler builds the UI.
+pub fn ApplicationRun(app: string) -> int {
+    return g_application_run(app, argsCount(), argsArgv())
+}
+
+// ApplicationRunArgs is ApplicationRun with an explicit argument list
+// (argv[0] should be the program name).
+pub fn ApplicationRunArgs(app: string, args: []string) -> int {
+    argv := strArray(args)
+    rc := g_application_run(app, len(args), argv)
+    libc.free(argv)
+    return rc
+}
+
+// argsCount/argsArgv read the process argv from the Skink runtime,
+// avoiding an std/os dependency for a two-line declaration.
+extern fn _skink_runtime_get_argc() -> int
+extern fn _skink_runtime_get_argv() -> []string
+fn argsCount() -> int {
+    return _skink_runtime_get_argc()
+}
+fn argsArgv() -> string {
+    raw := _skink_runtime_get_argv()
+    return strArray(raw)
+}
+
+// ApplicationQuit quits the application's main loop — the usual way to
+// end an app from a Quit action or close request.
+pub fn ApplicationQuit(app: string) {
+    g_application_quit(app)
+}
+
+// ApplicationGetDefault returns the process-wide default GApplication,
+// or "" if none has been set.
+pub fn ApplicationGetDefault() -> string {
+    return g_application_get_default()
+}
+
+// ApplicationHold marks the application as busy so it doesn't quit
+// when the last window closes (e.g. background work in progress).
+// Pair with ApplicationRelease.
+pub fn ApplicationHold(app: string) {
+    g_application_hold(app)
+}
+
+// ApplicationRelease undoes one ApplicationHold.
+pub fn ApplicationRelease(app: string) {
+    g_application_release(app)
+}
+
+// ApplicationSetAccels binds keyboard shortcuts to a detailed action
+// name (e.g. "app.quit" → ["<Control>q", "<Control>w"]).
+pub fn ApplicationSetAccels(app: string, actionName: string, accels: []string) {
+    arr := strArray(accels)
+    gtk_application_set_accels_for_action(app, actionName, arr)
+    libc.free(arr)
+}
+
+// --- signals ---
+
+// Signal connects cb to the named GObject signal and returns the
+// handler id (for SignalDisconnect). cb has the shape
+// fn(emitter: string) — it covers every void signal with no extra
+// parameters: "activate", "startup", "shutdown", "clicked", "toggled",
+// "changed", "search-changed", "map", "unmap", "destroy",
+// "notify::active", and so on. The emitter object is passed as GTK
+// user_data so the callback receives it.
+pub fn Signal(obj: string, sig: string, cb: fn(string)) -> int64 {
+    return g_signal_connect_data(obj, sig, cbPtr0(cb), obj, nullp(), 0)
+}
+
+// SignalArg connects cb to a signal carrying one extra parameter —
+// shape fn(param: string, emitter: string). Examples:
+//   "row-activated"  → cb(row, listbox)
+//   "activate"       → cb(param, action)  — param is the GVariant
+//                      parameter ("" for stateless actions)
+pub fn SignalArg(obj: string, sig: string, cb: fn(string, string)) -> int64 {
+    return g_signal_connect_data(obj, sig, cbPtr1(cb), obj, nullp(), 0)
+}
+
+// SignalBool connects a gboolean-returning handler for signals with no
+// extra parameters — fn(emitter: string) -> int. Examples:
+//   "close-request"  → return non-zero to veto the window closing.
+pub fn SignalBool(obj: string, sig: string, cb: fn(string) -> int) -> int64 {
+    return g_signal_connect_data(obj, sig, cbPtrBool0(cb), obj, nullp(), 0)
+}
+
+// SignalBoolArg connects a gboolean-returning handler for signals with
+// one int parameter — fn(param: int, emitter: string) -> int. Example:
+//   "state-set"      → param is the requested new switch state;
+//                      return non-zero to stop the default handling.
+pub fn SignalBoolArg(obj: string, sig: string, cb: fn(int, string) -> int) -> int64 {
+    return g_signal_connect_data(obj, sig, cbPtrBool1(cb), obj, nullp(), 0)
+}
+
+// SignalDisconnect removes a handler previously returned by Signal,
+// Signal3, or SignalBool.
+pub fn SignalDisconnect(obj: string, handlerID: int64) {
+    g_signal_handler_disconnect(obj, handlerID)
+}
+
+// --- actions & menus ---
+
+// SimpleActionNew creates a stateless GSimpleAction with no parameter
+// — the normal "activate" handler shape is fn(action, param, data)
+// connected via Signal3, where param is "".
+pub fn SimpleActionNew(name: string) -> string {
+    return g_simple_action_new(name, nullp())
+}
+
+// SimpleActionSetEnabled enables or disables an action.
+pub fn SimpleActionSetEnabled(actionName: string, enabled: bool) {
+    g_simple_action_set_enabled(actionName, b2i(enabled))
+}
+
+// ActionAdd registers an action on a GActionMap implementer: a
+// GtkApplication or AdwApplication ("app.*" scope), a
+// GtkApplicationWindow ("win.*" scope), or an ActionGroup. NOTE: a
+// plain GtkWindow is NOT a GActionMap — use WidgetInsertActionGroup
+// to give any widget a "win.*" (or other named) scope instead.
+pub fn ActionAdd(actionMap: string, actionName: string) {
+    g_action_map_add_action(actionMap, actionName)
+}
+
+// ActionGroupNew creates a GSimpleActionGroup — a container you fill
+// with ActionAdd and attach to a widget via WidgetInsertActionGroup.
+pub fn ActionGroupNew() -> string {
+    return g_simple_action_group_new()
+}
+
+// ActionGroupLookup returns the named action from a group, or "".
+pub fn ActionGroupLookup(grp: string, name: string) -> string {
+    return g_simple_action_group_lookup(grp, name)
+}
+
+// WidgetInsertActionGroup attaches an action group to any widget
+// under a scope name — e.g. WidgetInsertActionGroup(win, "win", grp)
+// makes the group's actions available as "win.<name>".
+pub fn WidgetInsertActionGroup(w: string, name: string, grp: string) {
+    gtk_widget_insert_action_group(w, name, grp)
+}
+
+// WidgetActivateAction invokes a scoped action (e.g. "win.close",
+// "app.quit") on a widget or its ancestors and returns whether an
+// action was found and activated.
+pub fn WidgetActivateAction(w: string, name: string) -> bool {
+    return gtk_widget_activate_action_variant(w, name, nullp()) != 0
+}
+
+// MenuNew creates an empty GMenu (menu model) for MenuButton,
+// popovers, or g_application_set_menubar-style usage.
+pub fn MenuNew() -> string {
+    return g_menu_new()
+}
+
+// MenuAppend adds an item bound to a detailed action name —
+// "app.quit", "win.close", or "win.find" style names.
+pub fn MenuAppend(menu: string, label: string, actionName: string) {
+    g_menu_append(menu, label, actionName)
+}
+
+// MenuPrepend inserts an item at the top of the menu.
+pub fn MenuPrepend(menu: string, label: string, actionName: string) {
+    g_menu_prepend(menu, label, actionName)
+}
+
+// MenuInsert inserts an item at position (0-based) in the menu.
+pub fn MenuInsert(menu: string, pos: int, label: string, actionName: string) {
+    g_menu_insert(menu, pos, label, actionName)
+}
+
+// MenuAppendSection appends a labeled section containing the items of
+// another GMenu created with MenuNew (pass "" for label to omit it).
+pub fn MenuAppendSection(menu: string, label: string, section: string) {
+    l := label
+    if int64(l) == 0 || str.Len(l) == 0 {
+        l = nullp()
+    }
+    g_menu_append_section(menu, l, section)
+}
+
+// MenuAppendSubmenu appends a cascading submenu.
+pub fn MenuAppendSubmenu(menu: string, label: string, submenu: string) {
+    g_menu_append_submenu(menu, label, submenu)
+}
+
+// MenuRemove removes the item at position.
+pub fn MenuRemove(menu: string, pos: int) {
+    g_menu_remove(menu, pos)
+}
+
+// MenuRemoveAll empties a menu.
+pub fn MenuRemoveAll(menu: string) {
+    g_menu_remove_all(menu)
+}
+
+// --- windows ---
+
+// ApplicationWindowNew creates a GtkApplicationWindow tied to a
+// GtkApplication — the standard top-level for GNOME apps. The window
+// closes the app when the last one is destroyed.
+pub fn ApplicationWindowNew(app: string) -> string {
+    return gtk_application_window_new(app)
+}
+
+// WindowNew creates a standalone GtkWindow not bound to an
+// application (e.g. secondary windows or non-app uses).
+pub fn WindowNew() -> string {
+    return gtk_window_new()
+}
+
+// WindowSetTitle sets the title-bar text.
+pub fn WindowSetTitle(w: string, title: string) {
+    gtk_window_set_title(w, title)
+}
+
+// WindowGetTitle returns the title-bar text ("" if unset).
+pub fn WindowGetTitle(w: string) -> string {
+    return dup(gtk_window_get_title(w))
+}
+
+// WindowSetDefaultSize sets the initial window geometry in pixels.
+pub fn WindowSetDefaultSize(w: string, width: int, height: int) {
+    gtk_window_set_default_size(w, width, height)
+}
+
+// WindowSetChild sets the single content widget of the window
+// (commonly a box, grid, or an adwaita ToolbarView).
+pub fn WindowSetChild(w: string, child: string) {
+    gtk_window_set_child(w, child)
+}
+
+// WindowGetChild returns the content widget, or "" if none.
+pub fn WindowGetChild(w: string) -> string {
+    return gtk_window_get_child(w)
+}
+
+// WindowSetTitlebar installs a custom title bar — typically a
+// GtkHeaderBar — replacing the default.
+pub fn WindowSetTitlebar(w: string, titlebar: string) {
+    gtk_window_set_titlebar(w, titlebar)
+}
+
+// WindowPresent shows the window and raises it — the standard way to
+// display the window after building it in "activate".
+pub fn WindowPresent(w: string) {
+    gtk_window_present(w)
+}
+
+// WindowClose requests that the window close (equivalent to clicking
+// the close button; honors "close-request" handlers).
+pub fn WindowClose(w: string) {
+    gtk_window_close(w)
+}
+
+// WindowDestroy immediately destroys the window and its contents.
+pub fn WindowDestroy(w: string) {
+    gtk_window_destroy(w)
+}
+
+// WindowSetResizable controls whether the user can resize the window.
+pub fn WindowSetResizable(w: string, resizable: bool) {
+    gtk_window_set_resizable(w, b2i(resizable))
+}
+
+// WindowSetModal makes the window modal to its transient parent.
+pub fn WindowSetModal(w: string, modal: bool) {
+    gtk_window_set_modal(w, b2i(modal))
+}
+
+// WindowSetTransientFor marks parent as this window's transient
+// parent (dialogs, preferences windows).
+pub fn WindowSetTransientFor(w: string, parent: string) {
+    gtk_window_set_transient_for(w, parent)
+}
+
+// WindowSetDecorated controls client-side/window-manager decorations.
+pub fn WindowSetDecorated(w: string, decorated: bool) {
+    gtk_window_set_decorated(w, b2i(decorated))
+}
+
+// WindowSetHideOnClose hides rather than destroys the window on close
+// — useful for windows shown repeatedly.
+pub fn WindowSetHideOnClose(w: string, hide: bool) {
+    gtk_window_set_hide_on_close(w, b2i(hide))
+}
+
+// WindowSetDeletable controls whether the close button is shown.
+pub fn WindowSetDeletable(w: string, deletable: bool) {
+    gtk_window_set_deletable(w, b2i(deletable))
+}
+
+// WindowSetApplication associates a standalone GtkWindow with an app
+// (ApplicationWindowNew already does this).
+pub fn WindowSetApplication(w: string, app: string) {
+    gtk_window_set_application(w, app)
+}
+
+// WindowMaximize maximizes the window.
+pub fn WindowMaximize(w: string) {
+    gtk_window_maximize(w)
+}
+
+// WindowUnmaximize restores a maximized window.
+pub fn WindowUnmaximize(w: string) {
+    gtk_window_unmaximize(w)
+}
+
+// WindowFullscreen makes the window fullscreen.
+pub fn WindowFullscreen(w: string) {
+    gtk_window_fullscreen(w)
+}
+
+// WindowUnfullscreen exits fullscreen.
+pub fn WindowUnfullscreen(w: string) {
+    gtk_window_unfullscreen(w)
+}
+
+// WindowIsMaximized reports whether the window is maximized.
+pub fn WindowIsMaximized(w: string) -> bool {
+    return gtk_window_is_maximized(w) != 0
+}
+
+// WindowIsFullscreen reports whether the window is fullscreen.
+pub fn WindowIsFullscreen(w: string) -> bool {
+    return gtk_window_is_fullscreen(w) != 0
+}
+
+// WindowSetDefaultWidget makes widget the default action widget —
+// activated when the user presses Enter.
+pub fn WindowSetDefaultWidget(w: string, widget: string) {
+    gtk_window_set_default_widget(w, widget)
+}
+
+// WindowSetFocus moves keyboard focus to widget ("" or 0 clears it).
+pub fn WindowSetFocus(w: string, widget: string) {
+    if int64(widget) == 0 || str.Len(widget) == 0 {
+        gtk_window_set_focus(w, nullp())
+        return
+    }
+    gtk_window_set_focus(w, widget)
+}
+
+// --- header bar ---
+
+// HeaderBarNew creates a GTK header bar for WindowSetTitlebar —
+// holds window controls, a title, and packed widgets.
+pub fn HeaderBarNew() -> string {
+    return gtk_header_bar_new()
+}
+
+// HeaderBarPackStart packs a widget at the start (left) of the bar.
+pub fn HeaderBarPackStart(hb: string, widget: string) {
+    gtk_header_bar_pack_start(hb, widget)
+}
+
+// HeaderBarPackEnd packs a widget at the end (right) of the bar.
+pub fn HeaderBarPackEnd(hb: string, widget: string) {
+    gtk_header_bar_pack_end(hb, widget)
+}
+
+// HeaderBarRemove removes a packed widget from the bar.
+pub fn HeaderBarRemove(hb: string, widget: string) {
+    gtk_header_bar_remove(hb, widget)
+}
+
+// HeaderBarSetShowTitleButtons shows or hides window controls
+// (min/max/close) in the bar.
+pub fn HeaderBarSetShowTitleButtons(hb: string, show: bool) {
+    gtk_header_bar_set_show_title_buttons(hb, b2i(show))
+}
+
+// HeaderBarSetTitleWidget replaces the default title label with a
+// custom widget (e.g. adw_window_title for title+subtitle).
+pub fn HeaderBarSetTitleWidget(hb: string, widget: string) {
+    gtk_header_bar_set_title_widget(hb, widget)
+}
+
+// HeaderBarSetDecorationLayout sets the window-button layout string,
+// e.g. ":minimize,maximize,close" or "" for default.
+pub fn HeaderBarSetDecorationLayout(hb: string, layout: string) {
+    gtk_header_bar_set_decoration_layout(hb, layout)
+}
+
+// --- widget common ops ---
+
+// WidgetSetVisible shows or hides a widget.
+pub fn WidgetSetVisible(w: string, visible: bool) {
+    gtk_widget_set_visible(w, b2i(visible))
+}
+
+// WidgetGetVisible reports whether a widget is marked visible.
+pub fn WidgetGetVisible(w: string) -> bool {
+    return gtk_widget_get_visible(w) != 0
+}
+
+// WidgetShow makes a widget visible (GTK4 widgets are visible by
+// default once a shown window is presented).
+pub fn WidgetShow(w: string) {
+    gtk_widget_set_visible(w, 1)
+}
+
+// WidgetHide hides a widget.
+pub fn WidgetHide(w: string) {
+    gtk_widget_set_visible(w, 0)
+}
+
+// WidgetSetHexpand controls whether the widget grows horizontally
+// when extra space is available.
+pub fn WidgetSetHexpand(w: string, expand: bool) {
+    gtk_widget_set_hexpand(w, b2i(expand))
+}
+
+// WidgetGetHexpand reports the horizontal expand flag.
+pub fn WidgetGetHexpand(w: string) -> bool {
+    return gtk_widget_get_hexpand(w) != 0
+}
+
+// WidgetSetVexpand controls whether the widget grows vertically.
+pub fn WidgetSetVexpand(w: string, expand: bool) {
+    gtk_widget_set_vexpand(w, b2i(expand))
+}
+
+// WidgetGetVexpand reports the vertical expand flag.
+pub fn WidgetGetVexpand(w: string) -> bool {
+    return gtk_widget_get_vexpand(w) != 0
+}
+
+// WidgetSetHalign sets horizontal alignment (Align* constants).
+pub fn WidgetSetHalign(w: string, align: int) {
+    gtk_widget_set_halign(w, align)
+}
+
+// WidgetSetValign sets vertical alignment (Align* constants).
+pub fn WidgetSetValign(w: string, align: int) {
+    gtk_widget_set_valign(w, align)
+}
+
+// WidgetSetMarginAll sets the same margin on all four sides.
+pub fn WidgetSetMarginAll(w: string, margin: int) {
+    gtk_widget_set_margin_top(w, margin)
+    gtk_widget_set_margin_bottom(w, margin)
+    gtk_widget_set_margin_start(w, margin)
+    gtk_widget_set_margin_end(w, margin)
+}
+
+// WidgetSetMarginTop sets the top margin in pixels.
+pub fn WidgetSetMarginTop(w: string, margin: int) {
+    gtk_widget_set_margin_top(w, margin)
+}
+
+// WidgetSetMarginBottom sets the bottom margin in pixels.
+pub fn WidgetSetMarginBottom(w: string, margin: int) {
+    gtk_widget_set_margin_bottom(w, margin)
+}
+
+// WidgetSetMarginStart sets the leading margin in pixels.
+pub fn WidgetSetMarginStart(w: string, margin: int) {
+    gtk_widget_set_margin_start(w, margin)
+}
+
+// WidgetSetMarginEnd sets the trailing margin in pixels.
+pub fn WidgetSetMarginEnd(w: string, margin: int) {
+    gtk_widget_set_margin_end(w, margin)
+}
+
+// WidgetSetSizeRequest sets the minimum size hint in pixels.
+pub fn WidgetSetSizeRequest(w: string, width: int, height: int) {
+    gtk_widget_set_size_request(w, width, height)
+}
+
+// WidgetSetSensitive controls whether the widget accepts input
+// (false renders it greyed out).
+pub fn WidgetSetSensitive(w: string, sensitive: bool) {
+    gtk_widget_set_sensitive(w, b2i(sensitive))
+}
+
+// WidgetGetSensitive reports the sensitivity flag.
+pub fn WidgetGetSensitive(w: string) -> bool {
+    return gtk_widget_get_sensitive(w) != 0
+}
+
+// WidgetSetTooltipText sets the hover tooltip.
+pub fn WidgetSetTooltipText(w: string, text: string) {
+    gtk_widget_set_tooltip_text(w, text)
+}
+
+// WidgetGrabFocus moves keyboard focus to the widget; returns whether
+// the grab succeeded.
+pub fn WidgetGrabFocus(w: string) -> bool {
+    return gtk_widget_grab_focus(w) != 0
+}
+
+// WidgetAddCssClass adds a GTK CSS class for styling (e.g.
+// "suggested-action", "destructive-action", "flat", "pill", "card",
+// "accent", "success", "warning", "error", "dim-label", "title",
+// "heading", "monospace", "numeric").
+pub fn WidgetAddCssClass(w: string, className: string) {
+    gtk_widget_add_css_class(w, className)
+}
+
+// WidgetRemoveCssClass removes a CSS class.
+pub fn WidgetRemoveCssClass(w: string, className: string) {
+    gtk_widget_remove_css_class(w, className)
+}
+
+// WidgetHasCssClass reports whether a CSS class is present.
+pub fn WidgetHasCssClass(w: string, className: string) -> bool {
+    return gtk_widget_has_css_class(w, className) != 0
+}
+
+// WidgetSetOpacity sets widget opacity 0.0 (transparent) to 1.0.
+pub fn WidgetSetOpacity(w: string, opacity: float) {
+    gtk_widget_set_opacity(w, opacity)
+}
+
+// WidgetSetName sets the widget's CSS node name (for stylesheet
+// selectors like #my-widget).
+pub fn WidgetSetName(w: string, name: string) {
+    gtk_widget_set_name(w, name)
+}
+
+// WidgetSetCanFocus controls whether the widget can take keyboard focus.
+pub fn WidgetSetCanFocus(w: string, can: bool) {
+    gtk_widget_set_can_focus(w, b2i(can))
+}
+
+// WidgetSetFocusOnClick controls whether clicking gives focus.
+pub fn WidgetSetFocusOnClick(w: string, onClick: bool) {
+    gtk_widget_set_focus_on_click(w, b2i(onClick))
+}
+
+// WidgetGetParent returns the parent widget handle, or "".
+pub fn WidgetGetParent(w: string) -> string {
+    return gtk_widget_get_parent(w)
+}
+
+// WidgetSetCursor sets the pointer shape from a named cursor
+// (e.g. "pointer", "text", "wait", "grab", "not-allowed").
+pub fn WidgetSetCursor(w: string, name: string) {
+    gtk_widget_set_cursor_from_name(w, name)
+}
+
+// --- layout containers ---
+
+// BoxNew creates a GtkBox layout container.
+pub fn BoxNew(orientation: int, spacing: int) -> string {
+    return gtk_box_new(orientation, spacing)
+}
+
+// BoxAppend adds a widget to the end of the box.
+pub fn BoxAppend(box: string, child: string) {
+    gtk_box_append(box, child)
+}
+
+// BoxPrepend adds a widget to the start of the box.
+pub fn BoxPrepend(box: string, child: string) {
+    gtk_box_prepend(box, child)
+}
+
+// BoxRemove removes a child widget.
+pub fn BoxRemove(box: string, child: string) {
+    gtk_box_remove(box, child)
+}
+
+// BoxInsertAfter inserts a child after the given sibling ("" = at start).
+pub fn BoxInsertAfter(box: string, child: string, sibling: string) {
+    gtk_box_insert_child_after(box, child, sibling)
+}
+
+// BoxSetSpacing sets the pixel gap between children.
+pub fn BoxSetSpacing(box: string, spacing: int) {
+    gtk_box_set_spacing(box, spacing)
+}
+
+// BoxGetSpacing returns the child spacing.
+pub fn BoxGetSpacing(box: string) -> int {
+    return gtk_box_get_spacing(box)
+}
+
+// BoxSetHomogeneous makes all children take equal space.
+pub fn BoxSetHomogeneous(box: string, homo: bool) {
+    gtk_box_set_homogeneous(box, b2i(homo))
+}
+
+// GridNew creates a GtkGrid layout container.
+pub fn GridNew() -> string {
+    return gtk_grid_new()
+}
+
+// GridAttach places child at (col, row) spanning width×height cells.
+pub fn GridAttach(grid: string, child: string, col: int, row: int, width: int, height: int) {
+    gtk_grid_attach(grid, child, col, row, width, height)
+}
+
+// GridSetRowSpacing sets the pixel gap between rows.
+pub fn GridSetRowSpacing(grid: string, spacing: int) {
+    gtk_grid_set_row_spacing(grid, spacing)
+}
+
+// GridSetColumnSpacing sets the pixel gap between columns.
+pub fn GridSetColumnSpacing(grid: string, spacing: int) {
+    gtk_grid_set_column_spacing(grid, spacing)
+}
+
+// GridSetRowHomogeneous makes all rows equal height.
+pub fn GridSetRowHomogeneous(grid: string, homo: bool) {
+    gtk_grid_set_row_homogeneous(grid, b2i(homo))
+}
+
+// GridSetColumnHomogeneous makes all columns equal width.
+pub fn GridSetColumnHomogeneous(grid: string, homo: bool) {
+    gtk_grid_set_column_homogeneous(grid, b2i(homo))
+}
+
+// StackNew creates a GtkStack — only one child visible at a time.
+pub fn StackNew() -> string {
+    return gtk_stack_new()
+}
+
+// StackAddNamed adds a named page and returns its GtkStackPage handle.
+pub fn StackAddNamed(stack: string, child: string, name: string) -> string {
+    return gtk_stack_add_named(stack, child, name)
+}
+
+// StackAddTitled adds a named page with a user-visible title
+// (used by GtkStackSwitcher).
+pub fn StackAddTitled(stack: string, child: string, name: string, title: string) -> string {
+    return gtk_stack_add_titled(stack, child, name, title)
+}
+
+// StackRemove removes a page.
+pub fn StackRemove(stack: string, child: string) {
+    gtk_stack_remove(stack, child)
+}
+
+// StackSetVisibleName selects the visible page by name.
+pub fn StackSetVisibleName(stack: string, name: string) {
+    gtk_stack_set_visible_child_name(stack, name)
+}
+
+// StackGetVisibleName returns the visible page's name, or "".
+pub fn StackGetVisibleName(stack: string) -> string {
+    return dup(gtk_stack_get_visible_child_name(stack))
+}
+
+// StackSetTransition sets the page-change animation
+// (StackTransition* constants).
+pub fn StackSetTransition(stack: string, transition: int) {
+    gtk_stack_set_transition_type(stack, transition)
+}
+
+// StackSetTransitionDuration sets the animation length in ms.
+pub fn StackSetTransitionDuration(stack: string, ms: int) {
+    gtk_stack_set_transition_duration(stack, ms)
+}
+
+// FrameNew creates a GtkFrame with an optional label ("" = none).
+pub fn FrameNew(label: string) -> string {
+    return gtk_frame_new(label)
+}
+
+// FrameSetChild sets the frame's single content widget.
+pub fn FrameSetChild(frame: string, child: string) {
+    gtk_frame_set_child(frame, child)
+}
+
+// FrameSetLabelAlign positions the label 0.0 (left) to 1.0 (right).
+pub fn FrameSetLabelAlign(frame: string, align: float) {
+    gtk_frame_set_label_align(frame, align)
+}
+
+// ScrolledWindowNew creates a GtkScrolledWindow viewport.
+pub fn ScrolledWindowNew() -> string {
+    return gtk_scrolled_window_new()
+}
+
+// ScrolledWindowSetChild sets the scrollable content widget.
+pub fn ScrolledWindowSetChild(sw: string, child: string) {
+    gtk_scrolled_window_set_child(sw, child)
+}
+
+// ScrolledWindowSetPolicy sets scrollbar policies
+// (Policy* constants for horizontal, vertical).
+pub fn ScrolledWindowSetPolicy(sw: string, h: int, v: int) {
+    gtk_scrolled_window_set_policy(sw, h, v)
+}
+
+// ScrolledWindowSetMinWidth sets the minimum visible width.
+pub fn ScrolledWindowSetMinWidth(sw: string, width: int) {
+    gtk_scrolled_window_set_min_content_width(sw, width)
+}
+
+// ScrolledWindowSetMinHeight sets the minimum visible height.
+pub fn ScrolledWindowSetMinHeight(sw: string, height: int) {
+    gtk_scrolled_window_set_min_content_height(sw, height)
+}
+
+// ScrolledWindowSetMaxWidth sets the maximum width before scrolling.
+pub fn ScrolledWindowSetMaxWidth(sw: string, width: int) {
+    gtk_scrolled_window_set_max_content_width(sw, width)
+}
+
+// ScrolledWindowSetMaxHeight sets the maximum height before scrolling.
+pub fn ScrolledWindowSetMaxHeight(sw: string, height: int) {
+    gtk_scrolled_window_set_max_content_height(sw, height)
+}
+
+// ScrolledWindowSetHasFrame draws a frame around the viewport.
+pub fn ScrolledWindowSetHasFrame(sw: string, has: bool) {
+    gtk_scrolled_window_set_has_frame(sw, b2i(has))
+}
+
+// PanedNew creates a two-pane split container (GtkPaned).
+pub fn PanedNew(orientation: int) -> string {
+    return gtk_paned_new(orientation)
+}
+
+// PanedSetStartChild sets the left/top pane widget.
+pub fn PanedSetStartChild(p: string, child: string) {
+    gtk_paned_set_start_child(p, child)
+}
+
+// PanedSetEndChild sets the right/bottom pane widget.
+pub fn PanedSetEndChild(p: string, child: string) {
+    gtk_paned_set_end_child(p, child)
+}
+
+// PanedSetPosition sets the divider position in pixels.
+pub fn PanedSetPosition(p: string, pos: int) {
+    gtk_paned_set_position(p, pos)
+}
+
+// PanedGetPosition returns the divider position.
+pub fn PanedGetPosition(p: string) -> int {
+    return gtk_paned_get_position(p)
+}
+
+// PanedSetResizeStart controls whether the start pane grows/shrinks.
+pub fn PanedSetResizeStart(p: string, resize: bool) {
+    gtk_paned_set_resize_start_child(p, b2i(resize))
+}
+
+// PanedSetResizeEnd controls whether the end pane grows/shrinks.
+pub fn PanedSetResizeEnd(p: string, resize: bool) {
+    gtk_paned_set_resize_end_child(p, b2i(resize))
+}
+
+// PanedSetShrinkStart allows the start pane to shrink below its request.
+pub fn PanedSetShrinkStart(p: string, shrink: bool) {
+    gtk_paned_set_shrink_start_child(p, b2i(shrink))
+}
+
+// PanedSetShrinkEnd allows the end pane to shrink below its request.
+pub fn PanedSetShrinkEnd(p: string, shrink: bool) {
+    gtk_paned_set_shrink_end_child(p, b2i(shrink))
+}
+
+// CenterBoxNew creates a GtkCenterBox (three slots, centered middle).
+pub fn CenterBoxNew() -> string {
+    return gtk_center_box_new()
+}
+
+// CenterBoxSetCenter sets the centered widget.
+pub fn CenterBoxSetCenter(b: string, w: string) {
+    gtk_center_box_set_center_widget(b, w)
+}
+
+// CenterBoxSetStart sets the start widget.
+pub fn CenterBoxSetStart(b: string, w: string) {
+    gtk_center_box_set_start_widget(b, w)
+}
+
+// CenterBoxSetEnd sets the end widget.
+pub fn CenterBoxSetEnd(b: string, w: string) {
+    gtk_center_box_set_end_widget(b, w)
+}
+
+// SeparatorNew creates a thin separator line.
+pub fn SeparatorNew(orientation: int) -> string {
+    return gtk_separator_new(orientation)
+}
+
+// --- buttons ---
+
+// ButtonNew creates a labeled button; connect "clicked" via Signal.
+pub fn ButtonNew(label: string) -> string {
+    return gtk_button_new_with_label(label)
+}
+
+// ButtonNewIcon creates an icon-only button from a themed icon name
+// (e.g. "document-open-symbolic", "list-add-symbolic").
+pub fn ButtonNewIcon(iconName: string) -> string {
+    return gtk_button_new_from_icon_name(iconName)
+}
+
+// ButtonNewRaw creates an empty button for custom child content.
+pub fn ButtonNewRaw() -> string {
+    return gtk_button_new()
+}
+
+// ButtonSetLabel sets the button label text.
+pub fn ButtonSetLabel(b: string, label: string) {
+    gtk_button_set_label(b, label)
+}
+
+// ButtonGetLabel returns the button label.
+pub fn ButtonGetLabel(b: string) -> string {
+    return dup(gtk_button_get_label(b))
+}
+
+// ButtonSetIconName sets the button's themed icon.
+pub fn ButtonSetIconName(b: string, iconName: string) {
+    gtk_button_set_icon_name(b, iconName)
+}
+
+// ButtonSetChild replaces the button's content widget entirely.
+pub fn ButtonSetChild(b: string, child: string) {
+    gtk_button_set_child(b, child)
+}
+
+// ButtonSetHasFrame hides the button frame (flat toolbar-style look).
+pub fn ButtonSetHasFrame(b: string, has: bool) {
+    gtk_button_set_has_frame(b, b2i(has))
+}
+
+// --- labels ---
+
+// LabelNew creates a text label ("" for empty).
+pub fn LabelNew(text: string) -> string {
+    return gtk_label_new(text)
+}
+
+// LabelSetText replaces the label text.
+pub fn LabelSetText(l: string, text: string) {
+    gtk_label_set_text(l, text)
+}
+
+// LabelGetText returns the label text.
+pub fn LabelGetText(l: string) -> string {
+    return dup(gtk_label_get_text(l))
+}
+
+// LabelSetMarkup sets Pango-markup text (e.g. "<b>bold</b>
+// <i>italic</i> <tt>mono</tt>").
+pub fn LabelSetMarkup(l: string, markup: string) {
+    gtk_label_set_markup(l, markup)
+}
+
+// LabelSetSelectable allows text selection/copying.
+pub fn LabelSetSelectable(l: string, selectable: bool) {
+    gtk_label_set_selectable(l, b2i(selectable))
+}
+
+// LabelSetWrap enables word wrapping.
+pub fn LabelSetWrap(l: string, wrap: bool) {
+    gtk_label_set_wrap(l, b2i(wrap))
+}
+
+// LabelSetXalign sets horizontal text alignment 0.0-1.0.
+pub fn LabelSetXalign(l: string, align: float) {
+    gtk_label_set_xalign(l, align)
+}
+
+// LabelSetYalign sets vertical text alignment 0.0-1.0.
+pub fn LabelSetYalign(l: string, align: float) {
+    gtk_label_set_yalign(l, align)
+}
+
+// LabelSetEllipsize truncates overflowing text with "…"
+// (Ellipsize* constants).
+pub fn LabelSetEllipsize(l: string, mode: int) {
+    gtk_label_set_ellipsize(l, mode)
+}
+
+// LabelSetLines limits the label to n lines (-1 = unlimited).
+pub fn LabelSetLines(l: string, lines: int) {
+    gtk_label_set_lines(l, lines)
+}
+
+// LabelSetJustify sets multi-line justification (Justify* constants).
+pub fn LabelSetJustify(l: string, justify: int) {
+    gtk_label_set_justify(l, justify)
+}
+
+// LabelSetMaxWidthChars caps the label width in characters.
+pub fn LabelSetMaxWidthChars(l: string, chars: int) {
+    gtk_label_set_max_width_chars(l, chars)
+}
+
+// LabelSetWidthChars requests a width in characters.
+pub fn LabelSetWidthChars(l: string, chars: int) {
+    gtk_label_set_width_chars(l, chars)
+}
+
+// --- entries ---
+
+// EntryNew creates a single-line text entry.
+pub fn EntryNew() -> string {
+    return gtk_entry_new()
+}
+
+// EntrySetText sets the entry text (GtkEditable interface).
+pub fn EntrySetText(e: string, text: string) {
+    gtk_editable_set_text(e, text)
+}
+
+// EntryGetText returns the entry text (owned copy).
+pub fn EntryGetText(e: string) -> string {
+    return dup(gtk_editable_get_text(e))
+}
+
+// EntrySetPlaceholder sets greyed-out placeholder text shown when
+// the entry is empty.
+pub fn EntrySetPlaceholder(e: string, text: string) {
+    gtk_entry_set_placeholder_text(e, text)
+}
+
+// EntrySetMaxLength limits input length (-1 = unlimited).
+pub fn EntrySetMaxLength(e: string, max: int) {
+    gtk_entry_set_max_length(e, max)
+}
+
+// EntrySetVisibility false shows bullets — for password fields.
+pub fn EntrySetVisibility(e: string, visible: bool) {
+    gtk_entry_set_visibility(e, b2i(visible))
+}
+
+// EntryGetVisibility reports the visibility flag.
+pub fn EntryGetVisibility(e: string) -> bool {
+    return gtk_entry_get_visibility(e) != 0
+}
+
+// EntrySetInputPurpose hints the input method (Input* constants;
+// InputPassword also enables non-visible text).
+pub fn EntrySetInputPurpose(e: string, purpose: int) {
+    gtk_entry_set_input_purpose(e, purpose)
+}
+
+// EntrySetIcon places a themed icon inside the entry
+// (EntryIconPrimary = leading, EntryIconSecondary = trailing).
+pub fn EntrySetIcon(e: string, position: int, iconName: string) {
+    gtk_entry_set_icon_from_icon_name(e, position, iconName)
+}
+
+// EntrySetIconTooltip sets an icon's hover tooltip.
+pub fn EntrySetIconTooltip(e: string, position: int, tooltip: string) {
+    gtk_entry_set_icon_tooltip_text(e, position, tooltip)
+}
+
+// EntrySetProgressFraction shows a progress underlay 0.0-1.0.
+pub fn EntrySetProgressFraction(e: string, fraction: float) {
+    gtk_entry_set_progress_fraction(e, fraction)
+}
+
+// EntrySetActivatesDefault makes Enter in the entry trigger the
+// window's default widget (e.g. the form's submit button).
+pub fn EntrySetActivatesDefault(e: string, activates: bool) {
+    gtk_entry_set_activates_default(e, b2i(activates))
+}
+
+// EntrySetEditable controls whether the text can be modified.
+pub fn EntrySetEditable(e: string, editable: bool) {
+    gtk_editable_set_editable(e, b2i(editable))
+}
+
+// EntrySetWidthChars sets the entry width in characters.
+pub fn EntrySetWidthChars(e: string, chars: int) {
+    gtk_editable_set_width_chars(e, chars)
+}
+
+// EntrySetMaxWidthChars caps the entry width in characters.
+pub fn EntrySetMaxWidthChars(e: string, chars: int) {
+    gtk_editable_set_max_width_chars(e, chars)
+}
+
+// SearchEntryNew creates a dedicated search entry with the standard
+// GNOME styling; emits "search-changed" (Signal, 2-arg shape).
+pub fn SearchEntryNew() -> string {
+    return gtk_search_entry_new()
+}
+
+// SearchEntrySetPlaceholder sets the search placeholder text.
+pub fn SearchEntrySetPlaceholder(e: string, text: string) {
+    gtk_search_entry_set_placeholder_text(e, text)
+}
+
+// SearchEntrySetDelay sets the debounce delay for "search-changed"
+// in milliseconds.
+pub fn SearchEntrySetDelay(e: string, ms: int) {
+    gtk_search_entry_set_search_delay(e, ms)
+}
+
+// --- switches & check buttons ---
+
+// SwitchNew creates an on/off toggle switch. Use SignalBool for
+// "state-set" or Signal for "notify::active".
+pub fn SwitchNew() -> string {
+    return gtk_switch_new()
+}
+
+// SwitchSetActive sets the on/off state.
+pub fn SwitchSetActive(s: string, active: bool) {
+    gtk_switch_set_active(s, b2i(active))
+}
+
+// SwitchGetActive reports the on/off state.
+pub fn SwitchGetActive(s: string) -> bool {
+    return gtk_switch_get_active(s) != 0
+}
+
+// CheckButtonNew creates an unchecked checkbox with a label.
+pub fn CheckButtonNew(label: string) -> string {
+    return gtk_check_button_new_with_label(label)
+}
+
+// CheckButtonNewRaw creates a label-less check button.
+pub fn CheckButtonNewRaw() -> string {
+    return gtk_check_button_new()
+}
+
+// CheckButtonSetActive checks or unchecks the button.
+pub fn CheckButtonSetActive(c: string, active: bool) {
+    gtk_check_button_set_active(c, b2i(active))
+}
+
+// CheckButtonGetActive reports the checked state.
+pub fn CheckButtonGetActive(c: string) -> bool {
+    return gtk_check_button_get_active(c) != 0
+}
+
+// CheckButtonSetLabel sets the checkbox label.
+pub fn CheckButtonSetLabel(c: string, label: string) {
+    gtk_check_button_set_label(c, label)
+}
+
+// CheckButtonGetLabel returns the checkbox label.
+pub fn CheckButtonGetLabel(c: string) -> string {
+    return dup(gtk_check_button_get_label(c))
+}
+
+// CheckButtonSetGroup joins group into this button's radio group —
+// pass the first-created CheckButton of the group as group. Exactly
+// one button in a group is checked at a time (GTK4 radio buttons).
+pub fn CheckButtonSetGroup(c: string, radioGroup: string) {
+    gtk_check_button_set_group(c, radioGroup)
+}
+
+// CheckButtonSetUnderline enables _mnemonic underscores in the label.
+pub fn CheckButtonSetUnderline(c: string, use: bool) {
+    gtk_check_button_set_use_underline(c, b2i(use))
+}
+
+// --- spin buttons, scales, progress, spinners ---
+
+// SpinButtonNew creates a numeric stepper for values in
+// [min, max] incremented by step.
+pub fn SpinButtonNew(min: float, max: float, step: float) -> string {
+    return gtk_spin_button_new_with_range(min, max, step)
+}
+
+// SpinButtonGetValue returns the current value.
+pub fn SpinButtonGetValue(s: string) -> float {
+    return gtk_spin_button_get_value(s)
+}
+
+// SpinButtonGetValueInt returns the value rounded to int.
+pub fn SpinButtonGetValueInt(s: string) -> int {
+    return gtk_spin_button_get_value_as_int(s)
+}
+
+// SpinButtonSetValue sets the value.
+pub fn SpinButtonSetValue(s: string, value: float) {
+    gtk_spin_button_set_value(s, value)
+}
+
+// SpinButtonSetDigits sets displayed decimal places.
+pub fn SpinButtonSetDigits(s: string, digits: int) {
+    gtk_spin_button_set_digits(s, digits)
+}
+
+// SpinButtonSetIncrements sets step and page increments.
+pub fn SpinButtonSetIncrements(s: string, step: float, page: float) {
+    gtk_spin_button_set_increments(s, step, page)
+}
+
+// SpinButtonSetRange adjusts the allowed range.
+pub fn SpinButtonSetRange(s: string, min: float, max: float) {
+    gtk_spin_button_set_range(s, min, max)
+}
+
+// SpinButtonSetNumeric limits input to numeric text.
+pub fn SpinButtonSetNumeric(s: string, numeric: bool) {
+    gtk_spin_button_set_numeric(s, b2i(numeric))
+}
+
+// SpinButtonSetWrap makes the value wrap around at the bounds.
+pub fn SpinButtonSetWrap(s: string, wrap: bool) {
+    gtk_spin_button_set_wrap(s, b2i(wrap))
+}
+
+// ScaleNew creates a horizontal or vertical value slider.
+pub fn ScaleNew(orientation: int, min: float, max: float, step: float) -> string {
+    return gtk_scale_new_with_range(orientation, min, max, step)
+}
+
+// ScaleGetValue returns the slider value (GtkRange).
+pub fn ScaleGetValue(s: string) -> float {
+    return gtk_range_get_value(s)
+}
+
+// ScaleSetValue sets the slider value.
+pub fn ScaleSetValue(s: string, value: float) {
+    gtk_range_set_value(s, value)
+}
+
+// ScaleSetInverted flips the direction (e.g. for vertical scales).
+pub fn ScaleSetInverted(s: string, inverted: bool) {
+    gtk_range_set_inverted(s, b2i(inverted))
+}
+
+// ScaleSetDrawValue shows the current value next to the slider.
+pub fn ScaleSetDrawValue(s: string, draw: bool) {
+    gtk_scale_set_draw_value(s, b2i(draw))
+}
+
+// ScaleSetValuePos positions the drawn value (Pos* constants).
+pub fn ScaleSetValuePos(s: string, pos: int) {
+    gtk_scale_set_value_pos(s, pos)
+}
+
+// ScaleSetDigits sets displayed decimal places.
+pub fn ScaleSetDigits(s: string, digits: int) {
+    gtk_scale_set_digits(s, digits)
+}
+
+// ScaleAddMark places a labeled tick mark (Pos* position, markup may
+// contain Pango markup or "").
+pub fn ScaleAddMark(s: string, value: float, position: int, markup: string) {
+    gtk_scale_add_mark(s, value, position, markup)
+}
+
+// ProgressBarNew creates a progress indicator.
+pub fn ProgressBarNew() -> string {
+    return gtk_progress_bar_new()
+}
+
+// ProgressBarSetFraction sets completion 0.0-1.0.
+pub fn ProgressBarSetFraction(p: string, fraction: float) {
+    gtk_progress_bar_set_fraction(p, fraction)
+}
+
+// ProgressBarGetFraction returns the current fraction.
+pub fn ProgressBarGetFraction(p: string) -> float {
+    return gtk_progress_bar_get_fraction(p)
+}
+
+// ProgressBarPulse advances the indeterminate pulse by one step.
+pub fn ProgressBarPulse(p: string) {
+    gtk_progress_bar_pulse(p)
+}
+
+// ProgressBarSetPulseStep sets the pulse step size.
+pub fn ProgressBarSetPulseStep(p: string, step: float) {
+    gtk_progress_bar_set_pulse_step(p, step)
+}
+
+// ProgressBarSetText overlays text on the bar.
+pub fn ProgressBarSetText(p: string, text: string) {
+    gtk_progress_bar_set_text(p, text)
+}
+
+// ProgressBarSetShowText controls text visibility.
+pub fn ProgressBarSetShowText(p: string, show: bool) {
+    gtk_progress_bar_set_show_text(p, b2i(show))
+}
+
+// ProgressBarSetInverted fills right-to-left.
+pub fn ProgressBarSetInverted(p: string, inverted: bool) {
+    gtk_progress_bar_set_inverted(p, b2i(inverted))
+}
+
+// SpinnerNew creates an indeterminate activity spinner.
+pub fn SpinnerNew() -> string {
+    return gtk_spinner_new()
+}
+
+// SpinnerStart starts the animation.
+pub fn SpinnerStart(s: string) {
+    gtk_spinner_start(s)
+}
+
+// SpinnerStop stops the animation.
+pub fn SpinnerStop(s: string) {
+    gtk_spinner_stop(s)
+}
+
+// SpinnerSetSpinning controls the animation state.
+pub fn SpinnerSetSpinning(s: string, spinning: bool) {
+    gtk_spinner_set_spinning(s, b2i(spinning))
+}
+
+// SpinnerGetSpinning reports the animation state.
+pub fn SpinnerGetSpinning(s: string) -> bool {
+    return gtk_spinner_get_spinning(s) != 0
+}
+
+// --- list boxes ---
+
+// ListBoxNew creates a vertical list container of GtkListBoxRows.
+pub fn ListBoxNew() -> string {
+    return gtk_list_box_new()
+}
+
+// ListBoxAppend adds a row or arbitrary child at the end.
+pub fn ListBoxAppend(lb: string, child: string) {
+    gtk_list_box_append(lb, child)
+}
+
+// ListBoxPrepend adds a child at the start.
+pub fn ListBoxPrepend(lb: string, child: string) {
+    gtk_list_box_prepend(lb, child)
+}
+
+// ListBoxInsert adds a child at position (0-based, -1 = end).
+pub fn ListBoxInsert(lb: string, child: string, position: int) {
+    gtk_list_box_insert(lb, child, position)
+}
+
+// ListBoxRemove removes a child.
+pub fn ListBoxRemove(lb: string, child: string) {
+    gtk_list_box_remove(lb, child)
+}
+
+// ListBoxRemoveAll removes every row.
+pub fn ListBoxRemoveAll(lb: string) {
+    gtk_list_box_remove_all(lb)
+}
+
+// ListBoxRowNew creates a selectable row container.
+pub fn ListBoxRowNew() -> string {
+    return gtk_list_box_row_new()
+}
+
+// ListBoxRowSetChild sets a row's content widget.
+pub fn ListBoxRowSetChild(row: string, child: string) {
+    gtk_list_box_row_set_child(row, child)
+}
+
+// ListBoxRowGetChild returns a row's content widget.
+pub fn ListBoxRowGetChild(row: string) -> string {
+    return gtk_list_box_row_get_child(row)
+}
+
+// ListBoxRowGetIndex returns a row's position (-1 if not in a list).
+pub fn ListBoxRowGetIndex(row: string) -> int {
+    return gtk_list_box_row_get_index(row)
+}
+
+// ListBoxGetSelectedRow returns the selected row, or "".
+pub fn ListBoxGetSelectedRow(lb: string) -> string {
+    return gtk_list_box_get_selected_row(lb)
+}
+
+// ListBoxSelectRow selects a row ("" or 0 selects none — mapped to NULL).
+pub fn ListBoxSelectRow(lb: string, row: string) {
+    if int64(row) == 0 || str.Len(row) == 0 {
+        gtk_list_box_select_row(lb, nullp())
+        return
+    }
+    gtk_list_box_select_row(lb, row)
+}
+
+// ListBoxUnselectRow deselects a row.
+pub fn ListBoxUnselectRow(lb: string, row: string) {
+    gtk_list_box_unselect_row(lb, row)
+}
+
+// ListBoxUnselectAll clears the selection.
+pub fn ListBoxUnselectAll(lb: string) {
+    gtk_list_box_unselect_all(lb)
+}
+
+// ListBoxGetRowAtIndex returns the row at index, or "".
+pub fn ListBoxGetRowAtIndex(lb: string, index: int) -> string {
+    return gtk_list_box_get_row_at_index(lb, index)
+}
+
+// ListBoxSetSelectionMode sets Selection* mode (default Browse:
+// exactly one selected).
+pub fn ListBoxSetSelectionMode(lb: string, mode: int) {
+    gtk_list_box_set_selection_mode(lb, mode)
+}
+
+// ListBoxSetSingleClick makes a single click emit "row-activated".
+pub fn ListBoxSetSingleClick(lb: string, single: bool) {
+    gtk_list_box_set_activate_on_single_click(lb, b2i(single))
+}
+
+// ListBoxSetShowSeparators draws separators between rows.
+pub fn ListBoxSetShowSeparators(lb: string, show: bool) {
+    gtk_list_box_set_show_separators(lb, b2i(show))
+}
+
+// --- dropdowns ---
+
+// StringListNew creates a GListModel of GtkStringObjects for
+// DropDownNew. Pass []string{} for an initially empty list.
+pub fn StringListNew(items: []string) -> string {
+    arr := strArray(items)
+    sl := gtk_string_list_new(arr)
+    libc.free(arr)
+    return sl
+}
+
+// StringListAppend adds a string to the model.
+pub fn StringListAppend(sl: string, item: string) {
+    gtk_string_list_append(sl, item)
+}
+
+// StringListRemove removes the item at position.
+pub fn StringListRemove(sl: string, position: int) {
+    gtk_string_list_remove(sl, position)
+}
+
+// StringListGetString returns the string at position.
+pub fn StringListGetString(sl: string, position: int) -> string {
+    return dup(gtk_string_list_get_string(sl, position))
+}
+
+// DropDownNew creates a GtkDropDown bound to a GListModel such as
+// StringListNew's result. The drop down takes ownership of the model
+// reference — do NOT call Unref on it afterwards (its popover iterates
+// the model at dispose).
+pub fn DropDownNew(model: string) -> string {
+    return gtk_drop_down_new(model, nullp())
+}
+
+// DropDownFromStrings creates a drop-down directly from a string list —
+// the common one-liner.
+pub fn DropDownFromStrings(items: []string) -> string {
+    arr := strArray(items)
+    dd := gtk_drop_down_new_from_strings(arr)
+    libc.free(arr)
+    return dd
+}
+
+// DropDownGetSelected returns the selected index.
+pub fn DropDownGetSelected(dd: string) -> int {
+    return gtk_drop_down_get_selected(dd)
+}
+
+// DropDownSetSelected selects an index.
+pub fn DropDownSetSelected(dd: string, position: int) {
+    gtk_drop_down_set_selected(dd, position)
+}
+
+// DropDownGetSelectedText returns the selected item's string when the
+// model is a GtkStringList ("" otherwise). Use Signal with
+// "notify::selected" to react to changes.
+pub fn DropDownGetSelectedText(dd: string) -> string {
+    item := gtk_drop_down_get_selected_item(dd)
+    if int64(item) == 0 {
+        return ""
+    }
+    return dup(gtk_string_object_get_string(item))
+}
+
+// DropDownSetEnableSearch adds a search field inside the popover.
+pub fn DropDownSetEnableSearch(dd: string, enable: bool) {
+    gtk_drop_down_set_enable_search(dd, b2i(enable))
+}
+
+// DropDownSetShowArrow hides/shows the popover arrow.
+pub fn DropDownSetShowArrow(dd: string, show: bool) {
+    gtk_drop_down_set_show_arrow(dd, b2i(show))
+}
+
+// --- text view ---
+
+// TextViewNew creates a multi-line text editor.
+pub fn TextViewNew() -> string {
+    return gtk_text_view_new()
+}
+
+// TextViewGetBuffer returns the widget's GtkTextBuffer handle.
+pub fn TextViewGetBuffer(tv: string) -> string {
+    return gtk_text_view_get_buffer(tv)
+}
+
+// TextBufferSetText replaces the buffer content entirely.
+pub fn TextBufferSetText(b: string, text: string) {
+    gtk_text_buffer_set_text(b, text, -1)
+}
+
+// TextBufferGetText returns the whole buffer content (owned copy).
+pub fn TextBufferGetText(b: string) -> string {
+    var start TextIter
+    var end TextIter
+    gtk_text_buffer_get_bounds(b, &start, &end)
+    return copyFree(gtk_text_buffer_get_text(b, &start, &end, 0))
+}
+
+// TextBufferAppend inserts text at the cursor position.
+pub fn TextBufferAppend(b: string, text: string) {
+    gtk_text_buffer_insert_at_cursor(b, text, -1)
+}
+
+// TextBufferCharCount returns the character count.
+pub fn TextBufferCharCount(b: string) -> int {
+    return gtk_text_buffer_get_char_count(b)
+}
+
+// TextBufferLineCount returns the line count.
+pub fn TextBufferLineCount(b: string) -> int {
+    return gtk_text_buffer_get_line_count(b)
+}
+
+// TextBufferClear deletes all content.
+pub fn TextBufferClear(b: string) {
+    var start TextIter
+    var end TextIter
+    gtk_text_buffer_get_bounds(b, &start, &end)
+    gtk_text_buffer_delete(b, &start, &end)
+}
+
+// TextViewSetMonospace uses a monospaced font (log/code views).
+pub fn TextViewSetMonospace(tv: string, mono: bool) {
+    gtk_text_view_set_monospace(tv, b2i(mono))
+}
+
+// TextViewSetEditable controls whether the user can edit.
+pub fn TextViewSetEditable(tv: string, editable: bool) {
+    gtk_text_view_set_editable(tv, b2i(editable))
+}
+
+// TextViewSetWrapMode sets line wrapping (Wrap* constants).
+pub fn TextViewSetWrapMode(tv: string, mode: int) {
+    gtk_text_view_set_wrap_mode(tv, mode)
+}
+
+// TextViewSetCursorVisible shows/hides the caret.
+pub fn TextViewSetCursorVisible(tv: string, visible: bool) {
+    gtk_text_view_set_cursor_visible(tv, b2i(visible))
+}
+
+// TextViewSetMargins sets padding inside the view edges.
+pub fn TextViewSetMargins(tv: string, margin: int) {
+    gtk_text_view_set_top_margin(tv, margin)
+    gtk_text_view_set_bottom_margin(tv, margin)
+    gtk_text_view_set_left_margin(tv, margin)
+    gtk_text_view_set_right_margin(tv, margin)
+}
+
+// TextViewSetJustification sets text justification.
+pub fn TextViewSetJustification(tv: string, justify: int) {
+    gtk_text_view_set_justification(tv, justify)
+}
+
+// TextViewSetAcceptsTab controls whether Tab inserts a tab character.
+pub fn TextViewSetAcceptsTab(tv: string, accepts: bool) {
+    gtk_text_view_set_accepts_tab(tv, b2i(accepts))
+}
+
+// TextViewScrollToEnd scrolls the view to the end of the buffer —
+// call after appending to a log view.
+pub fn TextViewScrollToEnd(tv: string) {
+    b := gtk_text_view_get_buffer(tv)
+    var iter TextIter
+    gtk_text_buffer_get_iter_at_offset(b, &iter, -1)
+    gtk_text_buffer_place_cursor(b, &iter)
+    gtk_text_view_scroll_to_iter(tv, &iter, 0.0, 0, 0.0, 1.0)
+}
+
+// --- images ---
+
+// PictureNew creates a GtkPicture displaying an image file
+// (PNG/JPEG/etc. via GDK texture loaders).
+pub fn PictureNew(filename: string) -> string {
+    return gtk_picture_new_for_filename(filename)
+}
+
+// PictureSetFilename changes the displayed image file.
+pub fn PictureSetFilename(p: string, filename: string) {
+    gtk_picture_set_filename(p, filename)
+}
+
+// PictureSetCanShrink allows the picture to shrink below its natural
+// size when space is tight.
+pub fn PictureSetCanShrink(p: string, can: bool) {
+    gtk_picture_set_can_shrink(p, b2i(can))
+}
+
+// PictureSetContentFit sets how the image fits its allocation
+// (Fit* constants).
+pub fn PictureSetContentFit(p: string, fit: int) {
+    gtk_picture_set_content_fit(p, fit)
+}
+
+// PictureSetAltText sets accessibility alt text.
+pub fn PictureSetAltText(p: string, text: string) {
+    gtk_picture_set_alternative_text(p, text)
+}
+
+// ImageNew creates a GtkImage displaying a themed icon name
+// (e.g. "folder-open-symbolic", "emblem-ok-symbolic").
+pub fn ImageNew(iconName: string) -> string {
+    return gtk_image_new_from_icon_name(iconName)
+}
+
+// ImageSetIconName changes the themed icon.
+pub fn ImageSetIconName(i: string, iconName: string) {
+    gtk_image_set_from_icon_name(i, iconName)
+}
+
+// ImageSetPixelSize forces an exact pixel size for the icon.
+pub fn ImageSetPixelSize(i: string, size: int) {
+    gtk_image_set_pixel_size(i, size)
+}
+
+// ImageSetIconSize sets the symbolic size class (IconSize* constants).
+pub fn ImageSetIconSize(i: string, size: int) {
+    gtk_image_set_icon_size(i, size)
+}
+
+// --- menu button ---
+
+// MenuButtonNew creates a button that pops open a GMenu.
+pub fn MenuButtonNew() -> string {
+    return gtk_menu_button_new()
+}
+
+// MenuButtonSetModel attaches a GMenu created by MenuNew — typically
+// containing "app.*" and "win.*" action items.
+pub fn MenuButtonSetModel(mb: string, menu: string) {
+    gtk_menu_button_set_menu_model(mb, menu)
+}
+
+// MenuButtonSetLabel sets the button text.
+pub fn MenuButtonSetLabel(mb: string, label: string) {
+    gtk_menu_button_set_label(mb, label)
+}
+
+// MenuButtonSetIconName sets a themed icon (e.g. "open-menu-symbolic").
+pub fn MenuButtonSetIconName(mb: string, iconName: string) {
+    gtk_menu_button_set_icon_name(mb, iconName)
+}
+
+// MenuButtonSetDirection controls the arrow direction (Arrow* constants).
+pub fn MenuButtonSetDirection(mb: string, direction: int) {
+    gtk_menu_button_set_direction(mb, direction)
+}
+
+// --- main loop helpers ---
+
+// TimeoutAdd registers a periodic callback: cb() -> int is invoked
+// every ms milliseconds while it returns non-zero (G_SOURCE_CONTINUE).
+// Return 0 to stop. Returns a source id for SourceRemove.
+pub fn TimeoutAdd(ms: int, cb: fn() -> int) -> int {
+    return g_timeout_add(ms, cbPtrIdle(cb), nullp())
+}
+
+// IdleAdd registers a callback run when the main loop is idle (while
+// cb returns non-zero it is rescheduled). Use it to touch widgets from
+// worker threads' completed work.
+pub fn IdleAdd(cb: fn() -> int) -> int {
+    return g_idle_add(cbPtrIdle(cb), nullp())
+}
+
+// SourceRemove cancels a TimeoutAdd/IdleAdd source.
+pub fn SourceRemove(id: int) -> bool {
+    return g_source_remove(id) != 0
+}
+
+// --- clipboard ---
+
+// ClipboardSetText copies text to the display clipboard. widget is
+// any realized widget — the clipboard is per-surface.
+pub fn ClipboardSetText(widget: string, text: string) {
+    cb := gtk_widget_get_clipboard(widget)
+    gdk_clipboard_set_text(cb, text)
+}
+
+// --- object lifecycle ---
+
+// Unref drops one g_object reference. Valid for objects you created
+// where GTK took its own reference — e.g. a GMenu after
+// MenuButtonSetModel or a GSimpleAction after ActionAdd (both GTK
+// calls ref). Do NOT unref things GTK consumed ownership of: models
+// passed to DropDownNew or adwaita.ComboRowSetModel, and action
+// groups after WidgetInsertActionGroup.
+pub fn Unref(obj: string) {
+    g_object_unref(obj)
+}

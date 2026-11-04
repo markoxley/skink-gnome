@@ -1,0 +1,192 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    skink-gnome/adwaita_test.skink
+// Purpose: Test suite for the adwaita module — version reporting,
+//          application/window construction, and a display-gated
+//          widget test covering ToolbarView, toasts, banners, status
+//          pages, preference rows, dialogs, and the style manager.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+module adwaita_test
+
+import "gnome"
+import "adwaita"
+import "std/testing"
+
+// TestVersion verifies the libadwaita runtime reports a 1.x version.
+pub fn TestVersion() {
+    testing.AssertContains(adwaita.Version(), "1.", "libadwaita is 1.x")
+}
+
+// TestApplicationNew creates an AdwApplication — display-free until
+// it is run.
+pub fn TestApplicationNew() {
+    app := adwaita.ApplicationNew("com.example.SkinkAdwaitaTest")
+    testing.AssertTrue(int64(app) != 0, "adw application non-null")
+    gnome.Unref(app)
+}
+
+// TestWidgets exercises the adwaita widget set — display-gated.
+pub fn TestWidgets() {
+    if !gnome.InitCheck() {
+        println("SKIP TestWidgets: no display")
+        return
+    }
+    adwaita.Init()
+
+    // Window skeleton: ToolbarView + header bar + window title.
+    app := adwaita.ApplicationNew("com.example.SkinkAdwWidgets")
+    win := adwaita.ApplicationWindowNew(app)
+    gnome.WindowSetTitle(win, "adw test")
+    view := adwaita.ToolbarViewNew()
+    hb := gnome.HeaderBarNew()
+    adwaita.ToolbarViewAddTopBar(view, hb)
+    wt := adwaita.WindowTitleNew("Title", "sub")
+    testing.AssertEqualString("Title", adwaita.WindowTitleGetTitle(wt), "window title")
+    adwaita.WindowTitleSetSubtitle(wt, "sub2")
+    testing.AssertEqualString("sub2", adwaita.WindowTitleGetSubtitle(wt), "window subtitle")
+    gnome.HeaderBarSetTitleWidget(hb, wt)
+    adwaita.ToolbarViewSetTopBarStyle(view, adwaita.ToolbarStyleRaised)
+    adwaita.WindowSetContent(win, view)
+
+    // Banner under the header bar.
+    banner := adwaita.BannerNew("Read-only")
+    adwaita.BannerSetRevealed(banner, true)
+    testing.AssertTrue(adwaita.BannerGetRevealed(banner), "banner revealed")
+    adwaita.BannerSetButtonLabel(banner, "Enable")
+    adwaita.BannerSetUseMarkup(banner, false)
+    adwaita.ToolbarViewAddTopBar(view, banner)
+
+    // Toast overlay wrapping content.
+    overlay := adwaita.ToastOverlayNew()
+    adwaita.ToolbarViewSetContent(view, overlay)
+    content := gnome.BoxNew(gnome.OrientVertical, 6)
+    gnome.WidgetSetMarginAll(content, 12)
+    adwaita.ToastOverlaySetChild(overlay, content)
+
+    toast := adwaita.ToastNew("Saved")
+    adwaita.ToastSetTimeout(toast, 3)
+    adwaita.ToastSetButtonLabel(toast, "Undo")
+    adwaita.ToastSetActionName(toast, "app.undo")
+    adwaita.ToastSetPriority(toast, adwaita.ToastNormal)
+    adwaita.ToastSetUseMarkup(toast, false)
+    adwaita.ToastOverlayAdd(overlay, toast)
+
+    // Status page.
+    sp := adwaita.StatusPageNew()
+    adwaita.StatusPageSetTitle(sp, "Nothing here")
+    testing.AssertEqualString("Nothing here", adwaita.StatusPageGetTitle(sp), "status title")
+    adwaita.StatusPageSetDescription(sp, "Create something")
+    adwaita.StatusPageSetIconName(sp, "folder-open-symbolic")
+    adwaita.StatusPageSetChild(sp, gnome.ButtonNew("New"))
+
+    // Preferences group + rows.
+    grp := adwaita.PreferencesGroupNew()
+    adwaita.PreferencesGroupSetTitle(grp, "General")
+    adwaita.PreferencesGroupSetDescription(grp, "App settings")
+    gnome.BoxAppend(content, grp)
+
+    ar := adwaita.ActionRowNew()
+    adwaita.RowSetTitle(ar, "Account")
+    testing.AssertEqualString("Account", adwaita.RowGetTitle(ar), "row title")
+    adwaita.ActionRowSetSubtitle(ar, "user@example.com")
+    testing.AssertEqualString("user@example.com", adwaita.ActionRowGetSubtitle(ar), "row subtitle")
+    adwaita.RowSetIconName(ar, "avatar-default-symbolic")
+    adwaita.ActionRowAddSuffix(ar, gnome.ImageNew("go-next-symbolic"))
+    adwaita.ActionRowAddPrefix(ar, gnome.ImageNew("contact-new-symbolic"))
+    adwaita.PreferencesGroupAdd(grp, ar)
+
+    sr := adwaita.SwitchRowNew()
+    adwaita.RowSetTitle(sr, "Notifications")
+    adwaita.SwitchRowSetActive(sr, true)
+    testing.AssertTrue(adwaita.SwitchRowGetActive(sr), "switch row on")
+    adwaita.PreferencesGroupAdd(grp, sr)
+
+    er := adwaita.ExpanderRowNew()
+    adwaita.RowSetTitle(er, "Advanced")
+    adwaita.ExpanderRowSetExpanded(er, true)
+    testing.AssertTrue(adwaita.ExpanderRowGetExpanded(er), "expander open")
+    adwaita.ExpanderRowSetEnableSwitch(er, true)
+    inner := adwaita.ActionRowNew()
+    adwaita.RowSetTitle(inner, "Sub-option")
+    adwaita.ExpanderRowAddRow(er, inner)
+    adwaita.PreferencesGroupAdd(grp, er)
+
+    spin := adwaita.SpinRowNew(0.0, 10.0, 0.5)
+    adwaita.RowSetTitle(spin, "Count")
+    adwaita.SpinRowSetValue(spin, 4.0)
+    testing.AssertEqualFloat(4.0, adwaita.SpinRowGetValue(spin), "spin row value")
+    adwaita.SpinRowSetDigits(spin, 0)
+    adwaita.SpinRowSetSnap(spin, true)
+    adwaita.PreferencesGroupAdd(grp, spin)
+
+    model := gnome.StringListNew([]string{"small", "large"})
+    cr := adwaita.ComboRowNew()
+    adwaita.RowSetTitle(cr, "Size")
+    adwaita.ComboRowSetModel(cr, model)
+    adwaita.ComboRowSetSelected(cr, 1)
+    testing.AssertEqualInt(1, adwaita.ComboRowGetSelected(cr), "combo selected")
+    adwaita.ComboRowSetEnableSearch(cr, true)
+    adwaita.PreferencesGroupAdd(grp, cr)
+    // ComboRowSetModel transfers model ownership — do not unref.
+
+    ety := adwaita.EntryRowNew()
+    adwaita.RowSetTitle(ety, "Name")
+    adwaita.EntryRowSetApplyButton(ety, true)
+    adwaita.EntryRowSetInputPurpose(ety, gnome.InputName)
+    gnome.EntrySetText(ety, "Ada")
+    testing.AssertEqualString("Ada", gnome.EntryGetText(ety), "entry row text")
+    adwaita.PreferencesGroupAdd(grp, ety)
+
+    pw := adwaita.PasswordEntryRowNew()
+    adwaita.RowSetTitle(pw, "Password")
+    adwaita.PreferencesGroupAdd(grp, pw)
+
+    // Alert + about dialogs (constructed, not presented).
+    dlg := adwaita.AlertDialogNew("Delete?", "This cannot be undone.")
+    adwaita.AlertDialogAddResponse(dlg, "cancel", "Cancel")
+    adwaita.AlertDialogAddResponse(dlg, "delete", "Delete")
+    adwaita.AlertDialogSetResponseAppearance(dlg, "delete", adwaita.ResponseDestructive)
+    adwaita.AlertDialogSetDefaultResponse(dlg, "cancel")
+    adwaita.AlertDialogSetCloseResponse(dlg, "cancel")
+    adwaita.AlertDialogSetBody(dlg, "Really?")
+    adwaita.AlertDialogSetHeading(dlg, "Confirm")
+
+    about := adwaita.AboutDialogNew()
+    adwaita.AboutSetAppName(about, "Test")
+    adwaita.AboutSetDeveloperName(about, "dev")
+    adwaita.AboutSetVersion(about, "1.0")
+    adwaita.AboutSetComments(about, "test app")
+    adwaita.AboutSetCopyright(about, "© 2026")
+    adwaita.AboutSetLicenseType(about, adwaita.LicenseApache20)
+    adwaita.AboutSetWebsite(about, "https://example.com")
+    adwaita.AboutSetIssueUrl(about, "https://example.com/bugs")
+    adwaita.AboutSetSupportUrl(about, "https://example.com/help")
+    adwaita.AboutSetDevelopers(about, []string{"Ada", "Grace"})
+
+    // Style manager — force dark then back to default.
+    sm := adwaita.StyleManager()
+    adwaita.StyleSetColorScheme(sm, adwaita.ColorSchemeForceDark)
+    testing.AssertTrue(adwaita.StyleIsDark(sm), "dark after force-dark")
+    adwaita.StyleSetColorScheme(sm, adwaita.ColorSchemeDefault)
+
+    gnome.WindowDestroy(win)
+    gnome.Unref(app)
+}

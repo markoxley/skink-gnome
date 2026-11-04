@@ -1,0 +1,1060 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    skink-gnome/adwaita.skink
+// Purpose: libadwaita bindings — the modern GNOME application toolkit
+//          layered over the gnome module's GTK4 core. Provides
+//          AdwApplication/AdwApplicationWindow, ToolbarView, toasts,
+//          banners, status pages, preference rows, alert dialogs, the
+//          about dialog, and the system style manager (dark/light).
+//
+//          All objects are opaque `string` handles, and every
+//          gtk/gnome function in the gnome module accepts them — an
+//          AdwApplicationWindow works with gnome.WindowSetTitle,
+//          gnome.Signal, gnome.BoxAppend, and so on.
+//
+// Example usage:
+//
+//   import "mod/markoxley/skink-gnome"
+//   import "mod/markoxley/skink-gnome/adwaita"
+//
+//   fn onActivate(app: string, data: string) {
+//       win := adwaita.ApplicationWindowNew(app)
+//       gnome.WindowSetTitle(win, "My App")
+//       view := adwaita.ToolbarViewNew()
+//       adwaita.ToolbarViewAddTopBar(view, gnome.HeaderBarNew())
+//       adwaita.ToolbarViewSetContent(view, buildContent())
+//       adwaita.WindowSetContent(win, view)
+//       gnome.WindowPresent(win)
+//   }
+//
+// Author:  Mark Oxley
+// Created: 2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+module adwaita
+
+import "std/libc"
+import "std/str"
+
+// --- libadwaita externs (libadwaita-1.so.0) ---
+//
+// As in the gnome module: all handles are `string` (i8*), gboolean is
+// int. Requires libadwaita >= 1.5 for the alert/about dialog APIs.
+
+// init + version
+extern fn adw_init()
+extern fn adw_get_major_version() -> int
+extern fn adw_get_minor_version() -> int
+extern fn adw_get_micro_version() -> int
+
+// application + window
+extern fn adw_application_new(id: string, flags: int) -> string
+extern fn adw_application_window_new(app: string) -> string
+extern fn adw_application_window_set_content(w: string, child: string)
+extern fn adw_application_window_get_content(w: string) -> string
+
+// toolbar view + window title
+extern fn adw_toolbar_view_new() -> string
+extern fn adw_toolbar_view_set_content(v: string, child: string)
+extern fn adw_toolbar_view_get_content(v: string) -> string
+extern fn adw_toolbar_view_add_top_bar(v: string, widget: string)
+extern fn adw_toolbar_view_add_bottom_bar(v: string, widget: string)
+extern fn adw_toolbar_view_remove(v: string, widget: string)
+extern fn adw_toolbar_view_set_top_bar_style(v: string, style: int)
+extern fn adw_toolbar_view_set_bottom_bar_style(v: string, style: int)
+extern fn adw_toolbar_view_set_reveal_top_bars(v: string, reveal: int)
+extern fn adw_toolbar_view_set_reveal_bottom_bars(v: string, reveal: int)
+extern fn adw_toolbar_view_set_extend_content_to_top_edge(v: string, extend: int)
+extern fn adw_toolbar_view_set_extend_content_to_bottom_edge(v: string, extend: int)
+extern fn adw_window_title_new(title: string, subtitle: string) -> string
+extern fn adw_window_title_set_title(wt: string, title: string)
+extern fn adw_window_title_get_title(wt: string) -> string
+extern fn adw_window_title_set_subtitle(wt: string, subtitle: string)
+extern fn adw_window_title_get_subtitle(wt: string) -> string
+
+// toasts
+extern fn adw_toast_overlay_new() -> string
+extern fn adw_toast_overlay_add_toast(o: string, toast: string)
+extern fn adw_toast_overlay_set_child(o: string, child: string)
+extern fn adw_toast_overlay_get_child(o: string) -> string
+extern fn adw_toast_new(title: string) -> string
+extern fn adw_toast_set_title(t: string, title: string)
+extern fn adw_toast_get_title(t: string) -> string
+extern fn adw_toast_set_button_label(t: string, label: string)
+extern fn adw_toast_set_action_name(t: string, actionName: string)
+extern fn adw_toast_set_timeout(t: string, seconds: int)
+extern fn adw_toast_set_priority(t: string, prio: int)
+extern fn adw_toast_set_use_markup(t: string, use: int)
+
+// banner
+extern fn adw_banner_new(title: string) -> string
+extern fn adw_banner_set_title(b: string, title: string)
+extern fn adw_banner_get_title(b: string) -> string
+extern fn adw_banner_set_revealed(b: string, revealed: int)
+extern fn adw_banner_get_revealed(b: string) -> int
+extern fn adw_banner_set_button_label(b: string, label: string)
+extern fn adw_banner_set_use_markup(b: string, use: int)
+
+// status page
+extern fn adw_status_page_new() -> string
+extern fn adw_status_page_set_title(p: string, title: string)
+extern fn adw_status_page_get_title(p: string) -> string
+extern fn adw_status_page_set_description(p: string, desc: string)
+extern fn adw_status_page_set_icon_name(p: string, icon: string)
+extern fn adw_status_page_set_paintable(p: string, paintable: string)
+extern fn adw_status_page_set_child(p: string, child: string)
+
+// preferences rows / groups
+extern fn adw_preferences_group_new() -> string
+extern fn adw_preferences_group_set_title(g: string, title: string)
+extern fn adw_preferences_group_set_description(g: string, desc: string)
+extern fn adw_preferences_group_add(g: string, child: string)
+extern fn adw_preferences_group_remove(g: string, child: string)
+extern fn adw_preferences_row_set_title(r: string, title: string)
+extern fn adw_preferences_row_get_title(r: string) -> string
+extern fn adw_preferences_row_set_title_selectable(r: string, s: int)
+extern fn adw_preferences_row_set_use_markup(r: string, use: int)
+extern fn adw_preferences_row_set_use_underline(r: string, use: int)
+extern fn adw_action_row_set_icon_name(r: string, icon: string)
+extern fn adw_action_row_new() -> string
+extern fn adw_action_row_set_subtitle(r: string, subtitle: string)
+extern fn adw_action_row_get_subtitle(r: string) -> string
+extern fn adw_action_row_set_subtitle_selectable(r: string, s: int)
+extern fn adw_action_row_set_subtitle_lines(r: string, lines: int)
+extern fn adw_action_row_set_title_lines(r: string, lines: int)
+extern fn adw_action_row_add_prefix(r: string, widget: string)
+extern fn adw_action_row_add_suffix(r: string, widget: string)
+extern fn adw_action_row_remove(r: string, widget: string)
+extern fn adw_action_row_set_activatable_widget(r: string, widget: string)
+extern fn adw_action_row_get_activatable(r: string) -> int
+extern fn adw_switch_row_new() -> string
+extern fn adw_switch_row_set_active(r: string, active: int)
+extern fn adw_switch_row_get_active(r: string) -> int
+extern fn adw_expander_row_new() -> string
+extern fn adw_expander_row_add_row(r: string, child: string)
+extern fn adw_expander_row_set_expanded(r: string, expanded: int)
+extern fn adw_expander_row_get_expanded(r: string) -> int
+extern fn adw_expander_row_set_enable_expansion(r: string, e: int)
+extern fn adw_expander_row_set_show_enable_switch(r: string, s: int)
+extern fn adw_spin_row_new(adjustment: string, climbRate: float, digits: int) -> string
+extern fn adw_spin_row_new_with_range(min: float, max: float, step: float) -> string
+extern fn adw_spin_row_get_value(r: string) -> float
+extern fn adw_spin_row_set_value(r: string, v: float)
+extern fn adw_spin_row_set_digits(r: string, d: int)
+extern fn adw_spin_row_set_snap_to_ticks(r: string, s: int)
+extern fn adw_spin_row_set_wrap(r: string, w: int)
+extern fn adw_combo_row_new() -> string
+extern fn adw_combo_row_set_model(r: string, model: string)
+extern fn adw_combo_row_get_selected(r: string) -> int
+extern fn adw_combo_row_set_selected(r: string, position: int)
+extern fn adw_combo_row_set_use_subtitle(r: string, use: int)
+extern fn adw_combo_row_set_enable_search(r: string, e: int)
+extern fn adw_entry_row_new() -> string
+extern fn adw_entry_row_set_show_apply_button(r: string, s: int)
+extern fn adw_entry_row_set_input_purpose(r: string, purpose: int)
+extern fn adw_entry_row_set_input_hints(r: string, hints: int)
+extern fn adw_entry_row_add_prefix(r: string, widget: string)
+extern fn adw_entry_row_add_suffix(r: string, widget: string)
+extern fn adw_password_entry_row_new() -> string
+
+// dialogs (libadwaita >= 1.5)
+extern fn adw_alert_dialog_new(heading: string, body: string) -> string
+extern fn adw_alert_dialog_add_response(d: string, id: string, label: string)
+extern fn adw_alert_dialog_set_response_appearance(d: string, id: string, appearance: int)
+extern fn adw_alert_dialog_set_default_response(d: string, id: string)
+extern fn adw_alert_dialog_set_close_response(d: string, id: string)
+extern fn adw_alert_dialog_get_response_label(d: string, id: string) -> string
+extern fn adw_alert_dialog_set_body(d: string, body: string)
+extern fn adw_alert_dialog_set_heading(d: string, heading: string)
+extern fn adw_alert_dialog_set_extra_child(d: string, child: string)
+extern fn adw_alert_dialog_choose(d: string, parent: string, cancellable: string, cb: string, data: string)
+extern fn adw_alert_dialog_choose_finish(d: string, result: string) -> string
+extern fn adw_dialog_present(d: string, parent: string)
+extern fn adw_dialog_close(d: string) -> int
+extern fn adw_dialog_set_content_width(d: string, width: int)
+extern fn adw_dialog_set_content_height(d: string, height: int)
+extern fn adw_dialog_set_child(d: string, child: string)
+extern fn adw_dialog_set_title(d: string, title: string)
+extern fn adw_dialog_set_presentation_mode(d: string, mode: int)
+
+// about dialog (libadwaita >= 1.5)
+extern fn adw_about_dialog_new() -> string
+extern fn adw_about_dialog_set_application_name(d: string, name: string)
+extern fn adw_about_dialog_set_application_icon(d: string, icon: string)
+extern fn adw_about_dialog_set_developer_name(d: string, name: string)
+extern fn adw_about_dialog_set_version(d: string, version: string)
+extern fn adw_about_dialog_set_release_notes_version(d: string, v: string)
+extern fn adw_about_dialog_set_release_notes(d: string, notes: string)
+extern fn adw_about_dialog_set_comments(d: string, comments: string)
+extern fn adw_about_dialog_set_website(d: string, url: string)
+extern fn adw_about_dialog_set_issue_url(d: string, url: string)
+extern fn adw_about_dialog_set_support_url(d: string, url: string)
+extern fn adw_about_dialog_set_copyright(d: string, copyright: string)
+extern fn adw_about_dialog_set_license_type(d: string, licenseType: int)
+extern fn adw_about_dialog_set_developers(d: string, developers: string)
+extern fn adw_about_dialog_set_designers(d: string, designers: string)
+extern fn adw_about_dialog_set_artists(d: string, artists: string)
+extern fn adw_about_dialog_set_documenters(d: string, documenters: string)
+extern fn adw_about_dialog_set_translator_credits(d: string, credits: string)
+extern fn adw_about_dialog_set_debug_info(d: string, info: string)
+extern fn adw_about_dialog_set_debug_info_filename(d: string, name: string)
+
+// style manager (dark/light mode)
+extern fn adw_style_manager_get_default() -> string
+extern fn adw_style_manager_set_color_scheme(m: string, scheme: int)
+extern fn adw_style_manager_get_color_scheme(m: string) -> int
+extern fn adw_style_manager_get_dark(m: string) -> int
+extern fn adw_style_manager_get_high_contrast(m: string) -> int
+extern fn adw_style_manager_get_system_supports_color_schemes(m: string) -> int
+
+// --- constants ---
+
+// AdwToolbarStyle values — raised gives bars a shadowed raised look,
+// flat removes the separator (used for in-app header bars), and
+// raised-border adds an outline.
+pub const ToolbarStyleFlat = 0
+pub const ToolbarStyleRaised = 1
+pub const ToolbarStyleRaisedBorder = 2
+
+// AdwColorScheme values for the style manager.
+pub const ColorSchemeDefault = 0
+pub const ColorSchemeForceLight = 1
+pub const ColorSchemePreferLight = 2
+pub const ColorSchemePreferDark = 3
+pub const ColorSchemeForceDark = 4
+
+// AdwToastPriority values.
+pub const ToastNormal = 0
+pub const ToastHigh = 1
+
+// AdwResponseAppearance values for alert dialog buttons.
+pub const ResponseDefault = 0
+pub const ResponseSuggested = 1
+pub const ResponseDestructive = 2
+
+// GtkLicense values for the about dialog's license field.
+pub const LicenseUnknown = 0
+pub const LicenseCustom = 1
+pub const LicenseGPL20 = 2
+pub const LicenseGPL30 = 3
+pub const LicenseLGPL21 = 4
+pub const LicenseLGPL30 = 5
+pub const LicenseBSD = 6
+pub const LicenseMITX11 = 7
+pub const LicenseArtistic = 8
+pub const LicenseGPL20Only = 9
+pub const LicenseGPL30Only = 10
+pub const LicenseLGPL21Only = 11
+pub const LicenseLGPL30Only = 12
+pub const LicenseAGPL30 = 13
+pub const LicenseAGPL30Only = 14
+pub const LicenseBSD3 = 15
+pub const LicenseApache20 = 16
+pub const LicenseMPL20 = 17
+pub const LicenseCC0 = 18
+pub const LicenseCCBY40 = 19
+pub const LicenseCCBYSA40 = 20
+
+// AdwDialogPresentationMode values — floating centers the dialog
+// over the parent; bottom-sheet slides up (mobile-style).
+pub const DialogAuto = 0
+pub const DialogFloating = 1
+pub const DialogBottomSheet = 2
+
+// --- internal helpers ---
+
+// nullp returns a genuine NULL pointer — Skink's "" literal is a
+// non-NULL pointer to a NUL byte, unsuitable where C expects NULL.
+fn nullp() -> string {
+    return string(int64(0))
+}
+
+// dup copies a borrowed C string into Skink-owned memory — calloc
+// zero-fills for NUL termination (see the gnome module's dup).
+fn dup(s: string) -> string {
+    if int64(s) == 0 {
+        return ""
+    }
+    n := int(libc.strlen(s))
+    out := libc.calloc(n + 1, 1)
+    libc.memcpy(out, s, int64(n))
+    return out
+}
+
+// cbPtrChoose extracts the code pointer from a Skink fn value for
+// GAsyncReadyCallback — void(source, result, data). The source fills
+// the closure's unused env arg, result lands in the first Skink param,
+// and user_data in the last. See the gnome module's cbPtr* for the
+// full convention.
+fn cbPtrChoose(cb: fn(string, string)) -> string {
+    var handle int64 = int64(0)
+    libc.memcpy(string(int64(&handle)), string(int64(&cb)), int64(8))
+    var code int64 = int64(0)
+    libc.memcpy(string(int64(&code)), string(handle), int64(8))
+    return string(code)
+}
+
+// strArray builds a NULL-terminated char** for the about dialog's
+// people-list setters.
+fn strArray(items: []string) -> string {
+    n := len(items)
+    buf := libc.calloc(n + 1, 8)
+    for i := 0; i < n; i = i + 1 {
+        // Copy via a local: slice literals carry cap=0 and &items[i]
+        // bounds-checks against capacity, not length.
+        s := items[i]
+        slot := string(int64(buf) + int64(i * 8))
+        libc.memcpy(slot, string(int64(&s)), int64(8))
+    }
+    return buf
+}
+
+// --- init & version ---
+
+// Init initializes libadwaita. AdwApplication does this automatically,
+// so it is only needed before adwaita widgets are used without an
+// AdwApplication.
+pub fn Init() {
+    adw_init()
+}
+
+// Version returns the linked libadwaita version, e.g. "1.10.0".
+pub fn Version() -> string {
+    return itoa(adw_get_major_version()) + "." + itoa(adw_get_minor_version()) + "." + itoa(adw_get_micro_version())
+}
+
+// itoa renders a small non-negative int.
+fn itoa(v: int) -> string {
+    if v == 0 {
+        return "0"
+    }
+    out := ""
+    for v > 0 {
+        out = str.Substr("0123456789", v % 10, 1) + out
+        v = v / 10
+    }
+    return out
+}
+
+// --- application & window ---
+
+// ApplicationNew creates an AdwApplication — a GtkApplication that
+// automatically initializes libadwaita and loads its styles. Use with
+// gnome.Signal "activate" and gnome.ApplicationRun.
+pub fn ApplicationNew(id: string) -> string {
+    return adw_application_new(id, 0)
+}
+
+// ApplicationNewFlags is ApplicationNew with explicit
+// GApplicationFlags (gnome.AppFlags* constants).
+pub fn ApplicationNewFlags(id: string, flags: int) -> string {
+    return adw_application_new(id, flags)
+}
+
+// ApplicationWindowNew creates an AdwApplicationWindow — the standard
+// top-level window for a modern GNOME app. Set content with
+// WindowSetContent (usually a ToolbarView).
+pub fn ApplicationWindowNew(app: string) -> string {
+    return adw_application_window_new(app)
+}
+
+// WindowSetContent sets the window's single content widget.
+pub fn WindowSetContent(w: string, child: string) {
+    adw_application_window_set_content(w, child)
+}
+
+// WindowGetContent returns the window's content widget, or "".
+pub fn WindowGetContent(w: string) -> string {
+    return adw_application_window_get_content(w)
+}
+
+// --- toolbar view & window title ---
+
+// ToolbarViewNew creates an AdwToolbarView: a top bar / content /
+// bottom bar container that is the standard GNOME window skeleton —
+// add a GtkHeaderBar with AddTopBar and the page with SetContent.
+pub fn ToolbarViewNew() -> string {
+    return adw_toolbar_view_new()
+}
+
+// ToolbarViewSetContent sets the scrolled page content.
+pub fn ToolbarViewSetContent(v: string, child: string) {
+    adw_toolbar_view_set_content(v, child)
+}
+
+// ToolbarViewGetContent returns the content widget.
+pub fn ToolbarViewGetContent(v: string) -> string {
+    return adw_toolbar_view_get_content(v)
+}
+
+// ToolbarViewAddTopBar adds a top bar (GtkHeaderBar, AdwHeaderBar,
+// search bar, or banner — several may be stacked).
+pub fn ToolbarViewAddTopBar(v: string, widget: string) {
+    adw_toolbar_view_add_top_bar(v, widget)
+}
+
+// ToolbarViewAddBottomBar adds a bottom bar.
+pub fn ToolbarViewAddBottomBar(v: string, widget: string) {
+    adw_toolbar_view_add_bottom_bar(v, widget)
+}
+
+// ToolbarViewRemove removes a previously added bar.
+pub fn ToolbarViewRemove(v: string, widget: string) {
+    adw_toolbar_view_remove(v, widget)
+}
+
+// ToolbarViewSetTopBarStyle sets the top bars' style (ToolbarStyle*).
+pub fn ToolbarViewSetTopBarStyle(v: string, style: int) {
+    adw_toolbar_view_set_top_bar_style(v, style)
+}
+
+// ToolbarViewSetBottomBarStyle sets the bottom bars' style.
+pub fn ToolbarViewSetBottomBarStyle(v: string, style: int) {
+    adw_toolbar_view_set_bottom_bar_style(v, style)
+}
+
+// ToolbarViewSetRevealTopBars shows/hides all top bars.
+pub fn ToolbarViewSetRevealTopBars(v: string, reveal: bool) {
+    adw_toolbar_view_set_reveal_top_bars(v, b2i(reveal))
+}
+
+// ToolbarViewSetRevealBottomBars shows/hides all bottom bars.
+pub fn ToolbarViewSetRevealBottomBars(v: string, reveal: bool) {
+    adw_toolbar_view_set_reveal_bottom_bars(v, b2i(reveal))
+}
+
+// ToolbarViewExtendTop lets content scroll underneath the top bars
+// (edge-to-edge layouts).
+pub fn ToolbarViewExtendTop(v: string, extend: bool) {
+    adw_toolbar_view_set_extend_content_to_top_edge(v, b2i(extend))
+}
+
+// ToolbarViewExtendBottom lets content scroll underneath bottom bars.
+pub fn ToolbarViewExtendBottom(v: string, extend: bool) {
+    adw_toolbar_view_set_extend_content_to_bottom_edge(v, b2i(extend))
+}
+
+// WindowTitleNew creates an AdwWindowTitle — a centered title +
+// subtitle for use with gnome.HeaderBarSetTitleWidget.
+pub fn WindowTitleNew(title: string, subtitle: string) -> string {
+    return adw_window_title_new(title, subtitle)
+}
+
+// WindowTitleSetTitle sets the title line.
+pub fn WindowTitleSetTitle(wt: string, title: string) {
+    adw_window_title_set_title(wt, title)
+}
+
+// WindowTitleGetTitle returns the title line.
+pub fn WindowTitleGetTitle(wt: string) -> string {
+    return dup(adw_window_title_get_title(wt))
+}
+
+// WindowTitleSetSubtitle sets the subtitle line.
+pub fn WindowTitleSetSubtitle(wt: string, subtitle: string) {
+    adw_window_title_set_subtitle(wt, subtitle)
+}
+
+// WindowTitleGetSubtitle returns the subtitle line.
+pub fn WindowTitleGetSubtitle(wt: string) -> string {
+    return dup(adw_window_title_get_subtitle(wt))
+}
+
+// --- toasts ---
+
+// ToastOverlayNew creates the toast host widget — wrap your content
+// in it with gnome.BoxAppend or use it as ToolbarView content root so
+// toasts can overlay the page.
+pub fn ToastOverlayNew() -> string {
+    return adw_toast_overlay_new()
+}
+
+// ToastOverlayAdd pushes a toast onto the overlay.
+pub fn ToastOverlayAdd(overlay: string, toast: string) {
+    adw_toast_overlay_add_toast(overlay, toast)
+}
+
+// ToastOverlaySetChild sets the overlay's single content widget —
+// toasts pop over it.
+pub fn ToastOverlaySetChild(overlay: string, child: string) {
+    adw_toast_overlay_set_child(overlay, child)
+}
+
+// ToastOverlayGetChild returns the overlay's content widget.
+pub fn ToastOverlayGetChild(overlay: string) -> string {
+    return adw_toast_overlay_get_child(overlay)
+}
+
+// ToastNew creates a notification toast with a title.
+pub fn ToastNew(title: string) -> string {
+    return adw_toast_new(title)
+}
+
+// ToastSetTitle updates the toast's text.
+pub fn ToastSetTitle(t: string, title: string) {
+    adw_toast_set_title(t, title)
+}
+
+// ToastSetButtonLabel adds an action button to the toast.
+pub fn ToastSetButtonLabel(t: string, label: string) {
+    adw_toast_set_button_label(t, label)
+}
+
+// ToastSetActionName binds the button to a detailed action name
+// (e.g. "win.undo" / "app.undo") — the GNOME pattern for undo toasts.
+pub fn ToastSetActionName(t: string, actionName: string) {
+    adw_toast_set_action_name(t, actionName)
+}
+
+// ToastSetTimeout sets auto-dismiss seconds (0 = stays until dismissed).
+pub fn ToastSetTimeout(t: string, seconds: int) {
+    adw_toast_set_timeout(t, seconds)
+}
+
+// ToastSetPriority sets ToastNormal or ToastHigh (high bypasses the queue).
+pub fn ToastSetPriority(t: string, prio: int) {
+    adw_toast_set_priority(t, prio)
+}
+
+// ToastSetUseMarkup interprets the title as Pango markup.
+pub fn ToastSetUseMarkup(t: string, use: bool) {
+    adw_toast_set_use_markup(t, b2i(use))
+}
+
+// --- banner ---
+
+// BannerNew creates an AdwBanner — the slim announcement bar GNOME
+// apps show under the header bar (e.g. "Document is read-only").
+pub fn BannerNew(title: string) -> string {
+    return adw_banner_new(title)
+}
+
+// BannerSetTitle updates the banner text.
+pub fn BannerSetTitle(b: string, title: string) {
+    adw_banner_set_title(b, title)
+}
+
+// BannerSetRevealed shows (animated) or hides the banner.
+pub fn BannerSetRevealed(b: string, revealed: bool) {
+    adw_banner_set_revealed(b, b2i(revealed))
+}
+
+// BannerGetRevealed reports whether the banner is shown.
+pub fn BannerGetRevealed(b: string) -> bool {
+    return adw_banner_get_revealed(b) != 0
+}
+
+// BannerSetButtonLabel gives the banner an action button (emits
+// "button-clicked" — Signal, 2-arg shape).
+pub fn BannerSetButtonLabel(b: string, label: string) {
+    adw_banner_set_button_label(b, label)
+}
+
+// BannerSetUseMarkup interprets the title as Pango markup.
+pub fn BannerSetUseMarkup(b: string, use: bool) {
+    adw_banner_set_use_markup(b, b2i(use))
+}
+
+// --- status page ---
+
+// StatusPageNew creates an AdwStatusPage — the icon + title +
+// description + optional child used for empty states and errors.
+pub fn StatusPageNew() -> string {
+    return adw_status_page_new()
+}
+
+// StatusPageSetTitle sets the headline.
+pub fn StatusPageSetTitle(p: string, title: string) {
+    adw_status_page_set_title(p, title)
+}
+
+// StatusPageGetTitle returns the headline.
+pub fn StatusPageGetTitle(p: string) -> string {
+    return dup(adw_status_page_get_title(p))
+}
+
+// StatusPageSetDescription sets the explanatory text.
+pub fn StatusPageSetDescription(p: string, desc: string) {
+    adw_status_page_set_description(p, desc)
+}
+
+// StatusPageSetIconName sets a themed icon (e.g.
+// "folder-open-symbolic", "dialog-error-symbolic").
+pub fn StatusPageSetIconName(p: string, iconName: string) {
+    adw_status_page_set_icon_name(p, iconName)
+}
+
+// StatusPageSetChild sets a widget below the description — typically
+// a call-to-action button.
+pub fn StatusPageSetChild(p: string, child: string) {
+    adw_status_page_set_child(p, child)
+}
+
+// --- preferences rows & groups ---
+
+// PreferencesGroupNew creates a titled boxed-list group for settings.
+pub fn PreferencesGroupNew() -> string {
+    return adw_preferences_group_new()
+}
+
+// PreferencesGroupSetTitle sets the group header text.
+pub fn PreferencesGroupSetTitle(g: string, title: string) {
+    adw_preferences_group_set_title(g, title)
+}
+
+// PreferencesGroupSetDescription sets the group's explanatory text.
+pub fn PreferencesGroupSetDescription(g: string, desc: string) {
+    adw_preferences_group_set_description(g, desc)
+}
+
+// PreferencesGroupAdd adds a row (ActionRow, SwitchRow, etc.).
+pub fn PreferencesGroupAdd(g: string, child: string) {
+    adw_preferences_group_add(g, child)
+}
+
+// PreferencesGroupRemove removes a row.
+pub fn PreferencesGroupRemove(g: string, child: string) {
+    adw_preferences_group_remove(g, child)
+}
+
+// RowSetTitle sets any AdwPreferencesRow's title text.
+pub fn RowSetTitle(r: string, title: string) {
+    adw_preferences_row_set_title(r, title)
+}
+
+// RowGetTitle returns any AdwPreferencesRow's title text.
+pub fn RowGetTitle(r: string) -> string {
+    return dup(adw_preferences_row_get_title(r))
+}
+
+// RowSetIconName sets a leading themed icon on any preferences row.
+pub fn RowSetIconName(r: string, iconName: string) {
+    adw_action_row_set_icon_name(r, iconName)
+}
+
+// RowSetTitleSelectable lets users select/copy the title text.
+pub fn RowSetTitleSelectable(r: string, selectable: bool) {
+    adw_preferences_row_set_title_selectable(r, b2i(selectable))
+}
+
+// RowSetUseMarkup interprets the title as Pango markup.
+pub fn RowSetUseMarkup(r: string, use: bool) {
+    adw_preferences_row_set_use_markup(r, b2i(use))
+}
+
+// ActionRowNew creates an AdwActionRow — a titled, optionally
+// activatable row with subtitle and prefix/suffix widgets. Emits
+// "activated" (Signal, 2-arg shape).
+pub fn ActionRowNew() -> string {
+    return adw_action_row_new()
+}
+
+// ActionRowSetSubtitle sets the smaller secondary text.
+pub fn ActionRowSetSubtitle(r: string, subtitle: string) {
+    adw_action_row_set_subtitle(r, subtitle)
+}
+
+// ActionRowGetSubtitle returns the subtitle.
+pub fn ActionRowGetSubtitle(r: string) -> string {
+    return dup(adw_action_row_get_subtitle(r))
+}
+
+// ActionRowAddPrefix adds a leading widget (icon, thumbnail).
+pub fn ActionRowAddPrefix(r: string, widget: string) {
+    adw_action_row_add_prefix(r, widget)
+}
+
+// ActionRowAddSuffix adds a trailing widget (arrow, switch, counter).
+pub fn ActionRowAddSuffix(r: string, widget: string) {
+    adw_action_row_add_suffix(r, widget)
+}
+
+// ActionRowRemove removes a prefix or suffix widget.
+pub fn ActionRowRemove(r: string, widget: string) {
+    adw_action_row_remove(r, widget)
+}
+
+// ActionRowSetActivatableWidget makes the whole row activate widget —
+// clicking the row behaves like activating that widget.
+pub fn ActionRowSetActivatableWidget(r: string, widget: string) {
+    adw_action_row_set_activatable_widget(r, widget)
+}
+
+// SwitchRowNew creates a row with a trailing on/off switch (binds to
+// the standard "notify::active" signal — connect via gnome.Signal).
+pub fn SwitchRowNew() -> string {
+    return adw_switch_row_new()
+}
+
+// SwitchRowSetActive sets the switch state.
+pub fn SwitchRowSetActive(r: string, active: bool) {
+    adw_switch_row_set_active(r, b2i(active))
+}
+
+// SwitchRowGetActive reports the switch state.
+pub fn SwitchRowGetActive(r: string) -> bool {
+    return adw_switch_row_get_active(r) != 0
+}
+
+// ExpanderRowNew creates a collapsible row that reveals child rows.
+pub fn ExpanderRowNew() -> string {
+    return adw_expander_row_new()
+}
+
+// ExpanderRowAddRow adds a child row under the expander.
+pub fn ExpanderRowAddRow(r: string, child: string) {
+    adw_expander_row_add_row(r, child)
+}
+
+// ExpanderRowSetExpanded opens or collapses the row.
+pub fn ExpanderRowSetExpanded(r: string, expanded: bool) {
+    adw_expander_row_set_expanded(r, b2i(expanded))
+}
+
+// ExpanderRowGetExpanded reports the expansion state.
+pub fn ExpanderRowGetExpanded(r: string) -> bool {
+    return adw_expander_row_get_expanded(r) != 0
+}
+
+// ExpanderRowSetEnableSwitch adds a switch that gates expansion.
+pub fn ExpanderRowSetEnableSwitch(r: string, show: bool) {
+    adw_expander_row_set_show_enable_switch(r, b2i(show))
+}
+
+// SpinRowNew creates a numeric preferences row with steppers.
+pub fn SpinRowNew(min: float, max: float, step: float) -> string {
+    return adw_spin_row_new_with_range(min, max, step)
+}
+
+// SpinRowGetValue returns the row's value.
+pub fn SpinRowGetValue(r: string) -> float {
+    return adw_spin_row_get_value(r)
+}
+
+// SpinRowSetValue sets the row's value.
+pub fn SpinRowSetValue(r: string, v: float) {
+    adw_spin_row_set_value(r, v)
+}
+
+// SpinRowSetDigits sets displayed decimal places.
+pub fn SpinRowSetDigits(r: string, digits: int) {
+    adw_spin_row_set_digits(r, digits)
+}
+
+// SpinRowSetSnap forces the value to the nearest step.
+pub fn SpinRowSetSnap(r: string, snap: bool) {
+    adw_spin_row_set_snap_to_ticks(r, b2i(snap))
+}
+
+// ComboRowNew creates a drop-down preferences row; set its model with
+// ComboRowSetModel (a gnome.StringListNew result works directly).
+pub fn ComboRowNew() -> string {
+    return adw_combo_row_new()
+}
+
+// ComboRowSetModel binds a GListModel to the row.
+pub fn ComboRowSetModel(r: string, model: string) {
+    adw_combo_row_set_model(r, model)
+}
+
+// ComboRowGetSelected returns the selected index.
+pub fn ComboRowGetSelected(r: string) -> int {
+    return adw_combo_row_get_selected(r)
+}
+
+// ComboRowSetSelected selects an index.
+pub fn ComboRowSetSelected(r: string, position: int) {
+    adw_combo_row_set_selected(r, position)
+}
+
+// ComboRowSetEnableSearch adds an in-popover search field.
+pub fn ComboRowSetEnableSearch(r: string, enable: bool) {
+    adw_combo_row_set_enable_search(r, b2i(enable))
+}
+
+// EntryRowNew creates a text-entry preferences row. The text is
+// read/written through the GtkEditable API (gnome.EntrySetText and
+// gnome.EntryGetText work directly on the row).
+pub fn EntryRowNew() -> string {
+    return adw_entry_row_new()
+}
+
+// EntryRowSetApplyButton shows an apply button (emits "apply").
+pub fn EntryRowSetApplyButton(r: string, show: bool) {
+    adw_entry_row_set_show_apply_button(r, b2i(show))
+}
+
+// EntryRowSetInputPurpose sets the input purpose (gnome.Input* constants).
+pub fn EntryRowSetInputPurpose(r: string, purpose: int) {
+    adw_entry_row_set_input_purpose(r, purpose)
+}
+
+// EntryRowAddPrefix adds a leading widget.
+pub fn EntryRowAddPrefix(r: string, widget: string) {
+    adw_entry_row_add_prefix(r, widget)
+}
+
+// EntryRowAddSuffix adds a trailing widget.
+pub fn EntryRowAddSuffix(r: string, widget: string) {
+    adw_entry_row_add_suffix(r, widget)
+}
+
+// PasswordEntryRowNew creates a password entry row with visibility
+// toggle built in.
+pub fn PasswordEntryRowNew() -> string {
+    return adw_password_entry_row_new()
+}
+
+// --- dialogs ---
+
+// AlertDialogNew creates an AdwAlertDialog — the modern GNOME
+// confirmation/message dialog (requires libadwaita >= 1.5).
+pub fn AlertDialogNew(heading: string, body: string) -> string {
+    return adw_alert_dialog_new(heading, body)
+}
+
+// AlertDialogAddResponse adds a response button with an id string
+// (e.g. "cancel", "ok", "delete") and visible label.
+pub fn AlertDialogAddResponse(d: string, id: string, label: string) {
+    adw_alert_dialog_add_response(d, id, label)
+}
+
+// AlertDialogSetResponseAppearance styles a response
+// (ResponseDefault, ResponseSuggested, ResponseDestructive).
+pub fn AlertDialogSetResponseAppearance(d: string, id: string, appearance: int) {
+    adw_alert_dialog_set_response_appearance(d, id, appearance)
+}
+
+// AlertDialogSetDefaultResponse marks the response activated by Enter.
+pub fn AlertDialogSetDefaultResponse(d: string, id: string) {
+    adw_alert_dialog_set_default_response(d, id)
+}
+
+// AlertDialogSetCloseResponse marks the response for Escape/close.
+pub fn AlertDialogSetCloseResponse(d: string, id: string) {
+    adw_alert_dialog_set_close_response(d, id)
+}
+
+// AlertDialogSetBody updates the body text.
+pub fn AlertDialogSetBody(d: string, body: string) {
+    adw_alert_dialog_set_body(d, body)
+}
+
+// AlertDialogSetHeading updates the heading.
+pub fn AlertDialogSetHeading(d: string, heading: string) {
+    adw_alert_dialog_set_heading(d, heading)
+}
+
+// AlertDialogSetExtraChild inserts a custom widget between the body
+// and the response buttons.
+pub fn AlertDialogSetExtraChild(d: string, child: string) {
+    adw_alert_dialog_set_extra_child(d, child)
+}
+
+// AlertDialogChoose presents the dialog modally over parent. cb has
+// shape fn(result: string, dialog: string) — inside it call
+// AlertDialogChooseFinish(dialog, result) to get the response id.
+// Requires libadwaita >= 1.5.
+pub fn AlertDialogChoose(d: string, parent: string, cb: fn(string, string)) {
+    adw_alert_dialog_choose(d, parent, nullp(), cbPtrChoose(cb), d)
+}
+
+// AlertDialogChooseFinish extracts the response id from the async
+// result inside the choose callback. Returns an owned copy.
+pub fn AlertDialogChooseFinish(d: string, result: string) -> string {
+    return dup(adw_alert_dialog_choose_finish(d, result))
+}
+
+// DialogPresent presents any AdwDialog (alert, about, custom) over
+// the parent window.
+pub fn DialogPresent(d: string, parent: string) {
+    adw_dialog_present(d, parent)
+}
+
+// DialogClose closes a presented dialog. Returns whether it closed.
+pub fn DialogClose(d: string) -> bool {
+    return adw_dialog_close(d) != 0
+}
+
+// DialogSetContentWidth requests a dialog width in pixels.
+pub fn DialogSetContentWidth(d: string, width: int) {
+    adw_dialog_set_content_width(d, width)
+}
+
+// DialogSetContentHeight requests a dialog height in pixels.
+pub fn DialogSetContentHeight(d: string, height: int) {
+    adw_dialog_set_content_height(d, height)
+}
+
+// DialogSetChild sets a custom dialog's content widget.
+pub fn DialogSetChild(d: string, child: string) {
+    adw_dialog_set_child(d, child)
+}
+
+// DialogSetTitle sets the dialog's title (shown in window switcher).
+pub fn DialogSetTitle(d: string, title: string) {
+    adw_dialog_set_title(d, title)
+}
+
+// DialogSetPresentationMode forces floating vs bottom-sheet
+// presentation (Dialog* constants; DialogAuto follows the system).
+pub fn DialogSetPresentationMode(d: string, mode: int) {
+    adw_dialog_set_presentation_mode(d, mode)
+}
+
+// --- about dialog ---
+
+// AboutDialogNew creates an AdwAboutDialog — the standard GNOME
+// about box (requires libadwaita >= 1.5). Fill in the fields below,
+// then DialogPresent it.
+pub fn AboutDialogNew() -> string {
+    return adw_about_dialog_new()
+}
+
+// AboutSetAppName sets the application name.
+pub fn AboutSetAppName(d: string, name: string) {
+    adw_about_dialog_set_application_name(d, name)
+}
+
+// AboutSetAppIcon sets the application icon name.
+pub fn AboutSetAppIcon(d: string, iconName: string) {
+    adw_about_dialog_set_application_icon(d, iconName)
+}
+
+// AboutSetDeveloperName sets the developer/author name.
+pub fn AboutSetDeveloperName(d: string, name: string) {
+    adw_about_dialog_set_developer_name(d, name)
+}
+
+// AboutSetVersion sets the version string.
+pub fn AboutSetVersion(d: string, version: string) {
+    adw_about_dialog_set_version(d, version)
+}
+
+// AboutSetComments sets the short description.
+pub fn AboutSetComments(d: string, comments: string) {
+    adw_about_dialog_set_comments(d, comments)
+}
+
+// AboutSetWebsite sets the project URL.
+pub fn AboutSetWebsite(d: string, url: string) {
+    adw_about_dialog_set_website(d, url)
+}
+
+// AboutSetIssueUrl sets the bug-report URL.
+pub fn AboutSetIssueUrl(d: string, url: string) {
+    adw_about_dialog_set_issue_url(d, url)
+}
+
+// AboutSetSupportUrl sets the support/docs URL.
+pub fn AboutSetSupportUrl(d: string, url: string) {
+    adw_about_dialog_set_support_url(d, url)
+}
+
+// AboutSetCopyright sets the copyright line.
+pub fn AboutSetCopyright(d: string, copyright: string) {
+    adw_about_dialog_set_copyright(d, copyright)
+}
+
+// AboutSetLicenseType sets the license (License* constants).
+pub fn AboutSetLicenseType(d: string, licenseType: int) {
+    adw_about_dialog_set_license_type(d, licenseType)
+}
+
+// AboutSetReleaseNotes sets the "What's New" text (Pango markup ok).
+pub fn AboutSetReleaseNotes(d: string, notes: string) {
+    adw_about_dialog_set_release_notes(d, notes)
+}
+
+// AboutSetDevelopers lists developer names.
+pub fn AboutSetDevelopers(d: string, names: []string) {
+    arr := strArray(names)
+    adw_about_dialog_set_developers(d, arr)
+    libc.free(arr)
+}
+
+// AboutSetDesigners lists designer names.
+pub fn AboutSetDesigners(d: string, names: []string) {
+    arr := strArray(names)
+    adw_about_dialog_set_designers(d, arr)
+    libc.free(arr)
+}
+
+// AboutSetArtists lists artist names.
+pub fn AboutSetArtists(d: string, names: []string) {
+    arr := strArray(names)
+    adw_about_dialog_set_artists(d, arr)
+    libc.free(arr)
+}
+
+// AboutSetDocumenters lists documentation authors.
+pub fn AboutSetDocumenters(d: string, names: []string) {
+    arr := strArray(names)
+    adw_about_dialog_set_documenters(d, arr)
+    libc.free(arr)
+}
+
+// AboutSetDebugInfo attaches diagnostic text copied by the
+// "Troubleshooting" section.
+pub fn AboutSetDebugInfo(d: string, info: string) {
+    adw_about_dialog_set_debug_info(d, info)
+}
+
+// --- style manager ---
+
+// StyleManager returns the default AdwStyleManager — call
+// StyleSetColorScheme on it to force dark/light appearance.
+pub fn StyleManager() -> string {
+    return adw_style_manager_get_default()
+}
+
+// StyleSetColorScheme sets the app color scheme
+// (ColorScheme* constants — ForceDark gives a dark app regardless of
+// the system setting).
+pub fn StyleSetColorScheme(m: string, scheme: int) {
+    adw_style_manager_set_color_scheme(m, scheme)
+}
+
+// StyleGetColorScheme returns the effective scheme.
+pub fn StyleGetColorScheme(m: string) -> int {
+    return adw_style_manager_get_color_scheme(m)
+}
+
+// StyleIsDark reports whether the app is currently rendered dark.
+pub fn StyleIsDark(m: string) -> bool {
+    return adw_style_manager_get_dark(m) != 0
+}
+
+// StyleIsHighContrast reports whether high-contrast mode is active.
+pub fn StyleIsHighContrast(m: string) -> bool {
+    return adw_style_manager_get_high_contrast(m) != 0
+}
+
+// StyleSystemSupportsSchemes reports whether the platform supports
+// light/dark switching at all (false on some desktop environments —
+// the scheme setting is then ignored).
+pub fn StyleSystemSupportsSchemes(m: string) -> bool {
+    return adw_style_manager_get_system_supports_color_schemes(m) != 0
+}
+
+// b2i converts a Skink bool to a C gboolean int.
+fn b2i(b: bool) -> int {
+    if b {
+        return 1
+    }
+    return 0
+}
