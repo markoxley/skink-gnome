@@ -76,10 +76,10 @@ fn main() -> int {
 ```
 
 A fuller example — menus, actions, shortcuts, toasts, a dark-mode
-switch row, and a destructive alert dialog — is in `demo/hello.skink`:
+switch row, and a destructive alert dialog — is in `hello.skink`:
 
 ```bash
-SKINK_HOME=/path/to/skink skink -o hello demo/hello.skink
+SKINK_HOME=/path/to/skink skink -o hello hello.skink
 ./hello
 ```
 
@@ -114,7 +114,7 @@ every void signal with no extra parameters:
 
 Handlers must be top-level (non-capturing) `fn`s — Skink fn values
 don't capture variables, so share state via globals (see
-`demo/hello.skink`). The return value from `Signal*` is a handler id
+`hello.skink`). The return value from `Signal*` is a handler id
 for `SignalDisconnect`.
 
 ### Actions & menus
