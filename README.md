@@ -1,3 +1,5 @@
+*Please be aware, this library is still experimental and may change in the future.*
+
 # GNOME (Skink)
 
 Native GNOME application bindings for Skink — GTK 4 + libadwaita, in
