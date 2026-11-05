@@ -107,8 +107,8 @@ every void signal with no extra parameters:
 
 | helper            | handler shape                       | signals |
 |-------------------|-------------------------------------|---------|
-| `Signal`          | `fn(emitter)`                       | `clicked`, `activate`, `startup`, `shutdown`, `toggled`, `changed`, `search-changed`, `notify::active`, `map`, `unmap`, `destroy` |
-| `SignalArg`       | `fn(param, emitter)`                | `row-activated` → `cb(row, listbox)`; `activate` (GSimpleAction) → `cb(param, action)` |
+| `Signal`          | `fn(emitter)`                       | `clicked`, `activate`, `startup`, `shutdown`, `toggled`, `changed`, `search-changed`, `map`, `unmap`, `destroy` |
+| `SignalArg`       | `fn(param, emitter)`                | `notify::*` → `cb(pspec, obj)`; `row-activated` → `cb(row, listbox)`; `activate` (GSimpleAction) → `cb(param, action)` |
 | `SignalBool`      | `fn(emitter) -> int`                | `close-request` → return non-zero to veto closing |
 | `SignalBoolArg`   | `fn(param: int, emitter) -> int`    | `state-set` → param is the requested state; return non-zero to block |
 

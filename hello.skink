@@ -78,7 +78,7 @@ fn onActivate(app: string) {
     row := adwaita.SwitchRowNew()
     adwaita.RowSetTitle(row, "Dark mode")
     adwaita.RowSetIconName(row, "weather-clear-night-symbolic")
-    gnome.Signal(row, "notify::active", onDarkToggle)
+    gnome.SignalArg(row, "notify::active", onDarkToggle)
     adwaita.PreferencesGroupAdd(grp, row)
     gnome.BoxAppend(content, grp)
 
@@ -100,8 +100,10 @@ fn onClick(btn: string) {
     adwaita.ToastOverlayAdd(gOverlay, toast)
 }
 
-// onDarkToggle switches the app's color scheme with the row.
-fn onDarkToggle(row: string) {
+// onDarkToggle switches the app's color scheme with the row. The
+// first param is the GParamSpec for "active" (unused); the emitter
+// (the row) comes second under SignalArg.
+fn onDarkToggle(param: string, row: string) {
     sm := adwaita.StyleManager()
     if adwaita.SwitchRowGetActive(row) {
         adwaita.StyleSetColorScheme(sm, adwaita.ColorSchemeForceDark)
