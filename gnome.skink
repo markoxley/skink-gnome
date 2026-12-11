@@ -44,7 +44,7 @@
 //
 //   import "mod/markoxley/skink-gnome"
 //
-//   fn onActivate(app: string, data: string) {
+//   fn onActivate(app: string) {
 //       win := gnome.ApplicationWindowNew(app)
 //       gnome.WindowSetTitle(win, "Hello GNOME")
 //       gnome.WindowPresent(win)
@@ -85,11 +85,13 @@ import "std/str"
 // init + version
 extern fn gtk_init()
 extern fn gtk_init_check() -> int
+extern fn gdk_display_get_default() -> string
 extern fn gtk_get_major_version() -> int
 extern fn gtk_get_minor_version() -> int
 extern fn gtk_get_micro_version() -> int
 
 // application
+extern fn g_application_new(id: string, flags: int) -> string
 extern fn gtk_application_new(id: string, flags: int) -> string
 extern fn gtk_application_set_accels_for_action(app: string, actionName: string, accels: string)
 extern fn g_application_run(app: string, argc: int, argv: string) -> int
@@ -603,6 +605,14 @@ fn nullp() -> string {
     return string(int64(0))
 }
 
+// NullHandle returns a genuine NULL object handle for APIs whose object
+// parameters are nullable. Do not use Skink's "" literal for this purpose:
+// it is a pointer to a NUL byte, not NULL. Test returned handles with
+// int64(handle) == 0 rather than string equality.
+pub fn NullHandle() -> string {
+    return nullp()
+}
+
 // dup copies a GTK-owned const char* into Skink-managed memory so
 // callers receive an owned string regardless of the getter's
 // ownership rules. calloc zero-fills so the result is NUL-terminated
@@ -705,17 +715,28 @@ pub fn Init() {
     gtk_init()
 }
 
+// DisplayAvailable initializes GTK if needed and reports whether a
+// usable default GdkDisplay exists. GTK 4 may return success from
+// gtk_init_check even when every requested backend failed, so checking
+// the display object is required before constructing widgets.
+pub fn DisplayAvailable() -> bool {
+    if gtk_init_check() == 0 {
+        return false
+    }
+    return int64(gdk_display_get_default()) != 0
+}
+
 // InitCheck initializes GTK and reports whether it succeeded — false
-// on headless systems without a display (no $WAYLAND_DISPLAY/$DISPLAY).
-// Prefer this in tests and tooling.
+// on headless systems without a usable display. Prefer this in tests
+// and tooling before constructing widgets.
 pub fn InitCheck() -> bool {
-    return gtk_init_check() != 0
+    return DisplayAvailable()
 }
 
 // Version returns the GTK version the module was linked against,
 // e.g. "4.24.1".
 pub fn Version() -> string {
-    return str.Concat(str.Concat(itoa(gtk_get_major_version()), str.Concat(".", str.Concat(itoa(gtk_get_minor_version()), str.Concat(".", itoa(gtk_get_micro_version()))))), "")
+    return str.Concat(itoa(gtk_get_major_version()), str.Concat(".", str.Concat(itoa(gtk_get_minor_version()), str.Concat(".", itoa(gtk_get_micro_version())))))
 }
 
 // MajorVersion returns the linked GTK major version (4).
@@ -753,6 +774,13 @@ fn digitStr(d: int) -> string {
 
 // --- application ---
 
+// GApplicationNew creates a plain Gio.Application with no GTK windowing
+// dependency. Prefer it for headless/background main-loop tasks; use
+// ApplicationNew for desktop applications that create GTK windows.
+pub fn GApplicationNew(id: string) -> string {
+    return g_application_new(id, AppFlagsNone)
+}
+
 // ApplicationNew creates a GtkApplication with the given application
 // ID in reverse-DNS form (e.g. "com.example.App") and no flags. The
 // ID must satisfy AppIdIsValid.
@@ -776,7 +804,10 @@ pub fn AppIdIsValid(id: string) -> bool {
 // arguments and returns its exit status. Connect the "activate"
 // (and optionally "startup") signal first — the handler builds the UI.
 pub fn ApplicationRun(app: string) -> int {
-    return g_application_run(app, argsCount(), argsArgv())
+    argv := argsArgv()
+    rc := g_application_run(app, argsCount(), argv)
+    libc.free(argv)
+    return rc
 }
 
 // ApplicationRunArgs is ApplicationRun with an explicit argument list
@@ -807,7 +838,7 @@ pub fn ApplicationQuit(app: string) {
 }
 
 // ApplicationGetDefault returns the process-wide default GApplication,
-// or "" if none has been set.
+// or a NULL handle if none has been set; test with int64(handle) == 0.
 pub fn ApplicationGetDefault() -> string {
     return g_application_get_default()
 }
@@ -836,11 +867,12 @@ pub fn ApplicationSetAccels(app: string, actionName: string, accels: []string) {
 
 // Signal connects cb to the named GObject signal and returns the
 // handler id (for SignalDisconnect). cb has the shape
-// fn(emitter: string) — it covers every void signal with no extra
-// parameters: "activate", "startup", "shutdown", "clicked", "toggled",
-// "changed", "search-changed", "map", "unmap", "destroy",
-// "notify::active", and so on. The emitter object is passed as GTK
-// user_data so the callback receives it.
+// fn(emitter: string) — it covers void signals with no extra
+// parameters: application "activate", "startup", "shutdown", "clicked",
+// "toggled", "changed", "search-changed", "map", "unmap", and similar
+// zero-argument signals. Signals carrying arguments (including
+// "notify::*" and GSimpleAction "activate") require SignalArg. The
+// emitter object is passed as GTK user_data so the callback receives it.
 pub fn Signal(obj: string, sig: string, cb: fn(string)) -> int64 {
     return g_signal_connect_data(obj, sig, cbPtr0(cb), obj, nullp(), 0)
 }
@@ -849,7 +881,7 @@ pub fn Signal(obj: string, sig: string, cb: fn(string)) -> int64 {
 // shape fn(param: string, emitter: string). Examples:
 //   "row-activated"  → cb(row, listbox)
 //   "activate"       → cb(param, action)  — param is the GVariant
-//                      parameter ("" for stateless actions)
+//                      parameter (a NULL handle for stateless actions)
 pub fn SignalArg(obj: string, sig: string, cb: fn(string, string)) -> int64 {
     return g_signal_connect_data(obj, sig, cbPtr1(cb), obj, nullp(), 0)
 }
@@ -870,16 +902,16 @@ pub fn SignalBoolArg(obj: string, sig: string, cb: fn(int, string) -> int) -> in
 }
 
 // SignalDisconnect removes a handler previously returned by Signal,
-// Signal3, or SignalBool.
+// SignalArg, SignalBool, or SignalBoolArg.
 pub fn SignalDisconnect(obj: string, handlerID: int64) {
     g_signal_handler_disconnect(obj, handlerID)
 }
 
 // --- actions & menus ---
 
-// SimpleActionNew creates a stateless GSimpleAction with no parameter
-// — the normal "activate" handler shape is fn(action, param, data)
-// connected via Signal3, where param is "".
+// SimpleActionNew creates a stateless GSimpleAction with no parameter.
+// Connect its "activate" signal with SignalArg as fn(param, action);
+// param is a NULL handle for stateless actions.
 pub fn SimpleActionNew(name: string) -> string {
     return g_simple_action_new(name, nullp())
 }
@@ -904,14 +936,17 @@ pub fn ActionGroupNew() -> string {
     return g_simple_action_group_new()
 }
 
-// ActionGroupLookup returns the named action from a group, or "".
+// ActionGroupLookup returns the named action from a group, or a NULL
+// handle when absent; test with int64(handle) == 0.
 pub fn ActionGroupLookup(grp: string, name: string) -> string {
     return g_simple_action_group_lookup(grp, name)
 }
 
 // WidgetInsertActionGroup attaches an action group to any widget
 // under a scope name — e.g. WidgetInsertActionGroup(win, "win", grp)
-// makes the group's actions available as "win.<name>".
+// makes the group's actions available as "win.<name>". The widget
+// references the group; release the caller's reference with Unref after
+// insertion when no further access is needed.
 pub fn WidgetInsertActionGroup(w: string, name: string, grp: string) {
     gtk_widget_insert_action_group(w, name, grp)
 }
@@ -1006,7 +1041,7 @@ pub fn WindowSetChild(w: string, child: string) {
     gtk_window_set_child(w, child)
 }
 
-// WindowGetChild returns the content widget, or "" if none.
+// WindowGetChild returns the content widget, or a NULL handle if none.
 pub fn WindowGetChild(w: string) -> string {
     return gtk_window_get_child(w)
 }
@@ -1108,9 +1143,10 @@ pub fn WindowSetDefaultWidget(w: string, widget: string) {
     gtk_window_set_default_widget(w, widget)
 }
 
-// WindowSetFocus moves keyboard focus to widget ("" or 0 clears it).
+// WindowSetFocus moves keyboard focus to widget. Pass NullHandle() to
+// clear the focus widget.
 pub fn WindowSetFocus(w: string, widget: string) {
-    if int64(widget) == 0 || str.Len(widget) == 0 {
+    if int64(widget) == 0 {
         gtk_window_set_focus(w, nullp())
         return
     }
@@ -1306,7 +1342,7 @@ pub fn WidgetSetFocusOnClick(w: string, onClick: bool) {
     gtk_widget_set_focus_on_click(w, b2i(onClick))
 }
 
-// WidgetGetParent returns the parent widget handle, or "".
+// WidgetGetParent returns the parent widget handle, or a NULL handle.
 pub fn WidgetGetParent(w: string) -> string {
     return gtk_widget_get_parent(w)
 }
@@ -2033,14 +2069,14 @@ pub fn ListBoxRowGetIndex(row: string) -> int {
     return gtk_list_box_row_get_index(row)
 }
 
-// ListBoxGetSelectedRow returns the selected row, or "".
+// ListBoxGetSelectedRow returns the selected row, or a NULL handle.
 pub fn ListBoxGetSelectedRow(lb: string) -> string {
     return gtk_list_box_get_selected_row(lb)
 }
 
-// ListBoxSelectRow selects a row ("" or 0 selects none — mapped to NULL).
+// ListBoxSelectRow selects a row. Pass NullHandle() to select none.
 pub fn ListBoxSelectRow(lb: string, row: string) {
-    if int64(row) == 0 || str.Len(row) == 0 {
+    if int64(row) == 0 {
         gtk_list_box_select_row(lb, nullp())
         return
     }
@@ -2057,7 +2093,7 @@ pub fn ListBoxUnselectAll(lb: string) {
     gtk_list_box_unselect_all(lb)
 }
 
-// ListBoxGetRowAtIndex returns the row at index, or "".
+// ListBoxGetRowAtIndex returns the row at index, or a NULL handle.
 pub fn ListBoxGetRowAtIndex(lb: string, index: int) -> string {
     return gtk_list_box_get_row_at_index(lb, index)
 }
@@ -2428,10 +2464,11 @@ pub fn ClipboardSetText(widget: string, text: string) {
 
 // Unref drops one g_object reference. Valid for objects you created
 // where GTK took its own reference — e.g. a GMenu after
-// MenuButtonSetModel or a GSimpleAction after ActionAdd (both GTK
-// calls ref). Do NOT unref things GTK consumed ownership of: models
-// passed to DropDownNew or adwaita.ComboRowSetModel, and action
-// groups after WidgetInsertActionGroup.
+// MenuButtonSetModel, a GSimpleAction after ActionAdd, or an action
+// group after WidgetInsertActionGroup. Do NOT unref the model reference
+// passed to DropDownNew because that constructor is transfer-full;
+// adwaita.ComboRowSetModel is instead transfer-none, so its caller
+// reference may be unreferenced after the row takes its own reference.
 pub fn Unref(obj: string) {
     g_object_unref(obj)
 }

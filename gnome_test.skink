@@ -6,9 +6,10 @@
 //
 // File:    skink-gnome/gnome_test.skink
 // Purpose: Test suite for the gnome module — GTK version reporting,
-//          application-id validation, application construction, and a
-//          display-gated widget smoke test exercising constructors and
-//          property round-trips across the whole bound widget set.
+//          application-id validation, application construction, display
+//          availability probing, and a display-gated widget smoke test
+//          exercising constructors and property round-trips across the
+//          whole bound widget set.
 //          Widget tests are skipped on headless systems (no display).
 // Author:  Mark Oxley
 // Created: 2026
@@ -28,7 +29,10 @@
 module gnome_test
 
 import "gnome"
+import "std/strconv"
 import "std/testing"
+
+extern fn getpid() -> int
 
 // TestVersion verifies the GTK runtime version reports as 4.x.
 pub fn TestVersion() {
@@ -54,6 +58,10 @@ pub fn TestApplicationNew() {
     app := gnome.ApplicationNew("com.example.SkinkGnomeTest")
     testing.AssertTrue(int64(app) != 0, "application handle is non-null")
     gnome.Unref(app)
+
+    gioApp := gnome.GApplicationNew("com.example.SkinkGnomeHeadlessTest")
+    testing.AssertTrue(int64(gioApp) != 0, "plain GApplication handle is non-null")
+    gnome.Unref(gioApp)
 }
 
 // TestSignalConnect verifies a handler id comes back from connecting
@@ -97,6 +105,16 @@ pub fn TestMenuAndAction() {
     gnome.Unref(sec)
     gnome.Unref(act)
     gnome.Unref(menu)
+}
+
+// TestDisplayGate verifies the display probe exported for headless
+// environments. The forced-invalid-backend regression behavior cannot be
+// reproduced after GTK has initialized in this process, so it is covered
+// by running this suite with GDK_BACKEND=nonexistent: widget construction
+// must be skipped rather than segfaulting.
+pub fn TestDisplayGate() {
+    testing.AssertTrue(gnome.DisplayAvailable() == gnome.InitCheck(), "display probe and init gate agree")
+    testing.AssertTrue(int64(gnome.NullHandle()) == 0, "null object handle is numeric zero")
 }
 
 // TestWidgets exercises every widget constructor and the key property
@@ -179,10 +197,14 @@ pub fn TestWidgets() {
     gnome.SearchEntrySetDelay(se, 100)
     gnome.BoxAppend(root, se)
 
-    // Switch + check button states.
+    // Switch + check button states. state-set also exercises the
+    // boolean-and-int signal callback trampoline.
+    stateSetSeen = -1
     sw := gnome.SwitchNew()
+    gnome.SignalBoolArg(sw, "state-set", onTestStateSet)
     gnome.SwitchSetActive(sw, true)
     testing.AssertTrue(gnome.SwitchGetActive(sw), "switch on")
+    testing.AssertEqualInt(1, stateSetSeen, "state-set callback ABI and parameter")
     gnome.SwitchSetActive(sw, false)
     testing.AssertFalse(gnome.SwitchGetActive(sw), "switch off")
     gnome.BoxAppend(root, sw)
@@ -252,6 +274,8 @@ pub fn TestWidgets() {
     testing.AssertEqualInt(1, gnome.ListBoxRowGetIndex(r2), "row index 1")
     gnome.ListBoxSelectRow(listb, r2)
     testing.AssertTrue(int64(gnome.ListBoxGetSelectedRow(listb)) == int64(r2), "selected row")
+    gnome.ListBoxSelectRow(listb, gnome.NullHandle())
+    testing.AssertTrue(int64(gnome.ListBoxGetSelectedRow(listb)) == 0, "null row clears selection")
     gnome.ListBoxUnselectAll(listb)
     testing.AssertTrue(int64(gnome.ListBoxGetRowAtIndex(listb, 0)) == int64(r1), "row at index")
     gnome.BoxAppend(root, listb)
@@ -356,6 +380,7 @@ pub fn TestWidgets() {
     grp := gnome.ActionGroupNew()
     gnome.ActionAdd(grp, quitAct)
     gnome.WidgetInsertActionGroup(win, "win", grp)
+    gnome.Unref(grp)
     testing.AssertTrue(gnome.WidgetActivateAction(btn, "win.quit"), "action activates through widget")
     testing.AssertFalse(gnome.WidgetActivateAction(btn, "win.nosuch"), "missing action returns false")
     testing.AssertTrue(actionTestFired == 1, "Skink callback invoked by GTK")
@@ -389,14 +414,39 @@ pub fn TestWidgets() {
     gnome.WidgetSetVisible(win, true)
     testing.AssertTrue(gnome.WidgetGetVisible(win), "window visible")
 
+    closeRequestSeen = 0
+    gnome.SignalBool(win, "close-request", onTestCloseRequest)
+    gnome.WindowClose(win)
+    testing.AssertEqualInt(1, closeRequestSeen, "close-request callback ABI")
+    testing.AssertTrue(gnome.WidgetGetVisible(win), "non-zero close-request return vetoes close")
+
     gnome.WindowDestroy(win)
+}
+
+// stateSetSeen and closeRequestSeen record invocations of the two
+// gboolean-calling-convention signal trampolines.
+var stateSetSeen = -1
+var closeRequestSeen = 0
+
+// onTestStateSet verifies the SignalBoolArg trampoline receives the
+// requested integer state as the first callback parameter.
+fn onTestStateSet(state: int, emitter: string) -> int {
+    stateSetSeen = state
+    return 0
+}
+
+// onTestCloseRequest verifies the SignalBool trampoline and vetoes the
+// close so the test can destroy the window exactly once afterwards.
+fn onTestCloseRequest(emitter: string) -> int {
+    closeRequestSeen = 1
+    return 1
 }
 
 // actionTestFired is set by onTestAction to prove GTK invoked the
 // Skink callback through the g_signal_connect_data trampoline.
 var actionTestFired = 0
 
-// onTestAction is the Signal3 test's action callback — the GTK side
+// onTestAction is the SignalArg action callback — the GTK side
 // calls it via gtk_widget_activate_action_variant("win.quit").
 fn onTestAction(param: string, act: string) {
     actionTestFired = 1
@@ -414,7 +464,43 @@ pub fn TestTimeoutIdle() {
     gnome.SourceRemove(iid)
 }
 
-// onTestTimeout is the main-loop source test's callback.
+// onTestTimeout is the main-loop source registration test's callback.
 fn onTestTimeout() -> int {
     return 0
+}
+
+// timeoutCallbackApp and timeoutCallbackFired coordinate the real main-loop
+// timeout test; GTK callbacks cannot capture local variables in Skink.
+var timeoutCallbackApp = ""
+var timeoutCallbackFired = 0
+
+// onTestTimeoutActivate satisfies GApplication's expectation that an
+// activate handler exists; the timeout performs the real test work.
+fn onTestTimeoutActivate(app: string) {
+}
+
+// onTestTimeoutCallback fires inside a plain GApplication main loop,
+// releases its hold, and stops after one invocation.
+fn onTestTimeoutCallback() -> int {
+    timeoutCallbackFired = 1
+    gnome.ApplicationRelease(timeoutCallbackApp)
+    gnome.ApplicationQuit(timeoutCallbackApp)
+    return 0
+}
+
+// TestTimeoutCallback runs a real GLib main loop through a headless-safe
+// plain GApplication and proves the fn() -> int timeout callback ABI is
+// invoked rather than merely registered.
+pub fn TestTimeoutCallback() {
+    timeoutCallbackFired = 0
+    app := gnome.GApplicationNew("com.example.SkinkGnomeTimeoutTest" + strconv.Itoa(getpid()))
+    timeoutCallbackApp = app
+    gnome.Signal(app, "activate", onTestTimeoutActivate)
+    gnome.ApplicationHold(app)
+    id := gnome.TimeoutAdd(1, onTestTimeoutCallback)
+    testing.AssertTrue(id > 0, "callback timeout source id")
+    status := gnome.ApplicationRun(app)
+    testing.AssertEqualInt(0, status, "timeout application exits successfully")
+    testing.AssertEqualInt(1, timeoutCallbackFired, "timeout callback invoked by main loop")
+    gnome.Unref(app)
 }

@@ -15,9 +15,9 @@ arch = "any"
 
 [dependencies]
 
-# Native link requirements for GTK 4 + libadwaita. The `-l:` soname form
-# links directly against the runtime libraries, so consumers do not need
-# the -devel packages installed (only libgtk-4.so.1 / libadwaita-1.so.0).
+# Native link requirements for GTK 4 + libadwaita + GtkSourceView 5. The
+# `-l:` soname form links directly against the runtime libraries, so
+# consumers do not need the -devel packages installed (only the .so.N files).
 # gobject/glib/gio are resolved transitively via gtk-4's NEEDED entries;
 # they are listed explicitly for robustness.
 #
@@ -25,4 +25,4 @@ arch = "any"
 # validator's isLibName rejects hyphens, which most real sonames have
 # (libgtk-4, libglib-2.0). ldflags entries only need to start with '-'.
 [link]
-ldflags = ["-l:libgtk-4.so.1", "-l:libadwaita-1.so.0", "-l:libgobject-2.0.so.0", "-l:libgio-2.0.so.0", "-l:libglib-2.0.so.0"]
+ldflags = ["-l:libgtk-4.so.1", "-l:libadwaita-1.so.0", "-l:libgtksourceview-5.so.0", "-l:libgobject-2.0.so.0", "-l:libgio-2.0.so.0", "-l:libglib-2.0.so.0"]

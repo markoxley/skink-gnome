@@ -766,7 +766,9 @@ pub fn ComboRowNew() -> string {
     return adw_combo_row_new()
 }
 
-// ComboRowSetModel binds a GListModel to the row.
+// ComboRowSetModel binds a GListModel to the row. The row takes its own
+// reference; release the caller's reference with gnome.Unref after setting
+// it when no further access is needed.
 pub fn ComboRowSetModel(r: string, model: string) {
     adw_combo_row_set_model(r, model)
 }

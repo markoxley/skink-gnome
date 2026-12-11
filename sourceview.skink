@@ -1,0 +1,2619 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    skink-gnome/sourceview.skink
+// Purpose: GtkSourceView 5 bindings for building source editors and IDEs
+//          in pure Skink. Covers syntax highlighting languages and style
+//          schemes, GtkSourceBuffer/GtkSourceView editor behavior, undo,
+//          search and replace, completion providers, snippets, gutters and
+//          source marks, whitespace visualization, the minimap, encodings,
+//          and asynchronous file loading/saving.
+//
+//          GtkSourceView 5 is the GTK 4 edition of the library. The linked
+//          module surface requires GtkSourceView 5.12 or newer because it
+//          exposes the visible-only-search API directly. Its objects
+//          subclass normal GTK objects: GtkSourceBuffer is a GtkTextBuffer
+//          and GtkSourceView is a GtkTextView, so the text, widget, signal,
+//          layout, clipboard, and window functions in the gnome module all
+//          operate on handles returned here.
+//
+//          All GObject instances are opaque handles (Skink `string` / i8*).
+//          Getters returning objects owned by a view, buffer, manager, or
+//          singleton are borrowed and must not be unreffed. Constructors
+//          return owned references; use gnome.Unref when the object is not
+//          otherwise owned by GTK. Source marks created in a buffer are
+//          owned by that buffer.
+//
+//          Position-oriented convenience functions use character offsets
+//          rather than exposing GtkTextIter directly. This keeps the public
+//          API ergonomic while preserving exact GtkTextIter layout internally
+//          for search, highlighting, source-mark, and transformation calls.
+//
+//          Asynchronous search and file loader/saver callbacks have the
+//          shape fn(result: string, operation: string). Inside file
+//          callbacks pass both values to FileLoaderLoadFinishError or
+//          FileSaverSaveFinishError; inside search callbacks use
+//          SearchForwardFinish or SearchBackwardFinish. Keep the operation,
+//          file, buffer, and callback fn value alive until completion.
+//
+// Example usage:
+//
+//   import "mod/markoxley/skink-gnome"
+//   import "mod/markoxley/skink-gnome/sourceview"
+//
+//   sourceview.Init()
+//   lm := sourceview.LanguageManagerDefault()
+//   lang := sourceview.LanguageManagerGetLanguage(lm, "python")
+//   buf := sourceview.BufferNewWithLanguage(lang)
+//   view := sourceview.ViewNewWithBuffer(buf)
+//   sourceview.ViewSetShowLineNumbers(view, true)
+//   sourceview.ViewSetHighlightCurrentLine(view, true)
+//   sourceview.ViewSetAutoIndent(view, true)
+//   gnome.TextViewSetMonospace(view, true)
+//
+// Author:  Mark Oxley
+// Created: 2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+module sourceview
+
+import "std/libc"
+import "std/str"
+
+// --- GtkSourceView / GTK / GLib externs ---
+//
+// Opaque objects are strings. gboolean/gint/guint are int, guint64 is
+// int64, and gdouble is float. Functions with GtkTextIter out-parameters
+// are wrapped in offset-oriented public APIs wherever practical.
+
+// init + version
+extern fn gtk_source_init()
+extern fn gtk_source_finalize()
+extern fn gtk_source_get_major_version() -> int
+extern fn gtk_source_get_minor_version() -> int
+extern fn gtk_source_get_micro_version() -> int
+extern fn gtk_source_check_version(major: int, minor: int, micro: int) -> int
+
+// GLib strings, objects, errors, and files
+extern fn g_free(ptr: string)
+extern fn g_strfreev(strv: string)
+extern fn g_error_free(err: string)
+extern fn g_slist_free(list: string)
+extern fn g_slist_append(list: string, data: string) -> string
+extern fn g_object_unref(obj: string)
+extern fn g_file_new_for_path(path: string) -> string
+extern fn g_file_new_for_uri(uri: string) -> string
+extern fn g_file_get_path(file: string) -> string
+extern fn g_file_get_uri(file: string) -> string
+extern fn g_cancellable_new() -> string
+extern fn g_cancellable_cancel(cancellable: string)
+extern fn g_cancellable_is_cancelled(cancellable: string) -> int
+extern fn g_cancellable_reset(cancellable: string)
+extern fn gdk_rgba_parse(rgba: *RGBA, spec: string) -> int
+extern fn gdk_rgba_to_string(rgba: *RGBA) -> string
+
+// GtkTextBuffer/View iterator and editing primitives used by wrappers.
+extern fn gtk_init_check() -> int
+extern fn gdk_display_get_default() -> string
+extern fn gtk_text_view_get_buffer(tv: string) -> string
+extern fn gtk_text_buffer_get_bounds(b: string, start: *TextIter, end: *TextIter)
+extern fn gtk_text_buffer_get_iter_at_offset(b: string, iter: *TextIter, offset: int)
+extern fn gtk_text_buffer_get_iter_at_line_offset(b: string, iter: *TextIter, line: int, offset: int)
+extern fn gtk_text_iter_get_offset(iter: *TextIter) -> int
+extern fn gtk_text_iter_get_line(iter: *TextIter) -> int
+extern fn gtk_text_buffer_insert(b: string, iter: *TextIter, text: string, length: int)
+extern fn gtk_text_buffer_delete(b: string, start: *TextIter, end: *TextIter)
+extern fn gtk_text_buffer_get_text(b: string, start: *TextIter, end: *TextIter, hidden: int) -> string
+extern fn gtk_text_buffer_place_cursor(b: string, iter: *TextIter)
+extern fn gtk_text_buffer_get_insert(b: string) -> string
+extern fn gtk_text_buffer_get_iter_at_mark(b: string, iter: *TextIter, mark: string)
+extern fn gtk_text_buffer_get_has_selection(b: string) -> int
+extern fn gtk_text_buffer_get_selection_bounds(b: string, start: *TextIter, end: *TextIter) -> int
+extern fn gtk_text_buffer_select_range(b: string, ins: *TextIter, bound: *TextIter)
+extern fn gtk_text_buffer_delete_selection(b: string, interactive: int, editable: int) -> int
+extern fn gtk_text_buffer_get_char_count(b: string) -> int
+extern fn gtk_text_buffer_undo(b: string)
+extern fn gtk_text_buffer_redo(b: string)
+extern fn gtk_text_buffer_begin_user_action(b: string)
+extern fn gtk_text_buffer_end_user_action(b: string)
+extern fn gtk_text_buffer_get_can_undo(b: string) -> int
+extern fn gtk_text_buffer_get_can_redo(b: string) -> int
+extern fn gtk_text_buffer_set_enable_undo(b: string, enable: int)
+extern fn gtk_text_buffer_get_enable_undo(b: string) -> int
+extern fn gtk_text_buffer_set_modified(b: string, modified: int)
+extern fn gtk_text_buffer_get_modified(b: string) -> int
+
+// languages and language manager
+extern fn gtk_source_language_get_id(language: string) -> string
+extern fn gtk_source_language_get_name(language: string) -> string
+extern fn gtk_source_language_get_section(language: string) -> string
+extern fn gtk_source_language_get_hidden(language: string) -> int
+extern fn gtk_source_language_get_metadata(language: string, name: string) -> string
+extern fn gtk_source_language_get_mime_types(language: string) -> string
+extern fn gtk_source_language_get_globs(language: string) -> string
+extern fn gtk_source_language_get_style_ids(language: string) -> string
+extern fn gtk_source_language_get_style_name(language: string, styleID: string) -> string
+extern fn gtk_source_language_get_style_fallback(language: string, styleID: string) -> string
+extern fn gtk_source_language_manager_new() -> string
+extern fn gtk_source_language_manager_get_default() -> string
+extern fn gtk_source_language_manager_get_language(lm: string, id: string) -> string
+extern fn gtk_source_language_manager_get_language_ids(lm: string) -> string
+extern fn gtk_source_language_manager_get_search_path(lm: string) -> string
+extern fn gtk_source_language_manager_set_search_path(lm: string, dirs: string)
+extern fn gtk_source_language_manager_append_search_path(lm: string, path: string)
+extern fn gtk_source_language_manager_prepend_search_path(lm: string, path: string)
+extern fn gtk_source_language_manager_guess_language(lm: string, filename: string, contentType: string) -> string
+
+// style schemes and manager
+extern fn gtk_source_style_scheme_get_id(scheme: string) -> string
+extern fn gtk_source_style_scheme_get_name(scheme: string) -> string
+extern fn gtk_source_style_scheme_get_description(scheme: string) -> string
+extern fn gtk_source_style_scheme_get_filename(scheme: string) -> string
+extern fn gtk_source_style_scheme_get_authors(scheme: string) -> string
+extern fn gtk_source_style_scheme_get_metadata(scheme: string, name: string) -> string
+extern fn gtk_source_style_scheme_manager_new() -> string
+extern fn gtk_source_style_scheme_manager_get_default() -> string
+extern fn gtk_source_style_scheme_manager_get_scheme(manager: string, id: string) -> string
+extern fn gtk_source_style_scheme_manager_get_scheme_ids(manager: string) -> string
+extern fn gtk_source_style_scheme_manager_get_search_path(manager: string) -> string
+extern fn gtk_source_style_scheme_manager_set_search_path(manager: string, dirs: string)
+extern fn gtk_source_style_scheme_manager_append_search_path(manager: string, path: string)
+extern fn gtk_source_style_scheme_manager_prepend_search_path(manager: string, path: string)
+extern fn gtk_source_style_scheme_manager_force_rescan(manager: string)
+
+// source buffer
+extern fn gtk_source_buffer_new(table: string) -> string
+extern fn gtk_source_buffer_new_with_language(language: string) -> string
+extern fn gtk_source_buffer_set_language(buffer: string, language: string)
+extern fn gtk_source_buffer_get_language(buffer: string) -> string
+extern fn gtk_source_buffer_set_style_scheme(buffer: string, scheme: string)
+extern fn gtk_source_buffer_get_style_scheme(buffer: string) -> string
+extern fn gtk_source_buffer_set_highlight_syntax(buffer: string, highlight: int)
+extern fn gtk_source_buffer_get_highlight_syntax(buffer: string) -> int
+extern fn gtk_source_buffer_set_highlight_matching_brackets(buffer: string, highlight: int)
+extern fn gtk_source_buffer_get_highlight_matching_brackets(buffer: string) -> int
+extern fn gtk_source_buffer_set_implicit_trailing_newline(buffer: string, enabled: int)
+extern fn gtk_source_buffer_get_implicit_trailing_newline(buffer: string) -> int
+extern fn gtk_source_buffer_get_loading(buffer: string) -> int
+extern fn gtk_source_buffer_ensure_highlight(buffer: string, start: *TextIter, end: *TextIter)
+extern fn gtk_source_buffer_create_source_mark(buffer: string, name: string, category: string, whereIter: *TextIter) -> string
+extern fn gtk_source_buffer_forward_iter_to_source_mark(buffer: string, iter: *TextIter, category: string) -> int
+extern fn gtk_source_buffer_backward_iter_to_source_mark(buffer: string, iter: *TextIter, category: string) -> int
+extern fn gtk_source_buffer_remove_source_marks(buffer: string, start: *TextIter, end: *TextIter, category: string)
+extern fn gtk_source_buffer_get_source_marks_at_iter(buffer: string, iter: *TextIter, category: string) -> string
+extern fn gtk_source_buffer_get_source_marks_at_line(buffer: string, line: int, category: string) -> string
+extern fn gtk_source_buffer_iter_has_context_class(buffer: string, iter: *TextIter, className: string) -> int
+extern fn gtk_source_buffer_get_context_classes_at_iter(buffer: string, iter: *TextIter) -> string
+extern fn gtk_source_buffer_iter_forward_to_context_class_toggle(buffer: string, iter: *TextIter, className: string) -> int
+extern fn gtk_source_buffer_iter_backward_to_context_class_toggle(buffer: string, iter: *TextIter, className: string) -> int
+extern fn gtk_source_buffer_change_case(buffer: string, caseType: int, start: *TextIter, end: *TextIter)
+extern fn gtk_source_buffer_join_lines(buffer: string, start: *TextIter, end: *TextIter)
+extern fn gtk_source_buffer_sort_lines(buffer: string, start: *TextIter, end: *TextIter, flags: int, column: int)
+
+// source view
+extern fn gtk_source_view_new() -> string
+extern fn gtk_source_view_new_with_buffer(buffer: string) -> string
+extern fn gtk_source_view_set_show_line_numbers(view: string, show: int)
+extern fn gtk_source_view_get_show_line_numbers(view: string) -> int
+extern fn gtk_source_view_set_show_line_marks(view: string, show: int)
+extern fn gtk_source_view_get_show_line_marks(view: string) -> int
+extern fn gtk_source_view_set_highlight_current_line(view: string, highlight: int)
+extern fn gtk_source_view_get_highlight_current_line(view: string) -> int
+extern fn gtk_source_view_set_show_right_margin(view: string, show: int)
+extern fn gtk_source_view_get_show_right_margin(view: string) -> int
+extern fn gtk_source_view_set_right_margin_position(view: string, pos: int)
+extern fn gtk_source_view_get_right_margin_position(view: string) -> int
+extern fn gtk_source_view_set_tab_width(view: string, width: int)
+extern fn gtk_source_view_get_tab_width(view: string) -> int
+extern fn gtk_source_view_set_indent_width(view: string, width: int)
+extern fn gtk_source_view_get_indent_width(view: string) -> int
+extern fn gtk_source_view_set_auto_indent(view: string, enable: int)
+extern fn gtk_source_view_get_auto_indent(view: string) -> int
+extern fn gtk_source_view_set_insert_spaces_instead_of_tabs(view: string, enable: int)
+extern fn gtk_source_view_get_insert_spaces_instead_of_tabs(view: string) -> int
+extern fn gtk_source_view_set_indent_on_tab(view: string, enable: int)
+extern fn gtk_source_view_get_indent_on_tab(view: string) -> int
+extern fn gtk_source_view_indent_lines(view: string, start: *TextIter, end: *TextIter)
+extern fn gtk_source_view_unindent_lines(view: string, start: *TextIter, end: *TextIter)
+extern fn gtk_source_view_set_smart_backspace(view: string, enable: int)
+extern fn gtk_source_view_get_smart_backspace(view: string) -> int
+extern fn gtk_source_view_set_smart_home_end(view: string, mode: int)
+extern fn gtk_source_view_get_smart_home_end(view: string) -> int
+extern fn gtk_source_view_set_background_pattern(view: string, pattern: int)
+extern fn gtk_source_view_get_background_pattern(view: string) -> int
+extern fn gtk_source_view_set_enable_snippets(view: string, enable: int)
+extern fn gtk_source_view_get_enable_snippets(view: string) -> int
+extern fn gtk_source_view_get_visual_column(view: string, iter: *TextIter) -> int
+extern fn gtk_source_view_get_completion(view: string) -> string
+extern fn gtk_source_view_get_hover(view: string) -> string
+extern fn gtk_source_view_get_gutter(view: string, windowType: int) -> string
+extern fn gtk_source_view_get_space_drawer(view: string) -> string
+extern fn gtk_source_view_set_mark_attributes(view: string, category: string, attributes: string, prio: int)
+extern fn gtk_source_view_get_mark_attributes(view: string, category: string, prio: *int) -> string
+extern fn gtk_source_view_push_snippet(view: string, snippet: string, location: *TextIter)
+
+// search settings and context
+extern fn gtk_source_search_settings_new() -> string
+extern fn gtk_source_search_settings_set_search_text(settings: string, text: string)
+extern fn gtk_source_search_settings_get_search_text(settings: string) -> string
+extern fn gtk_source_search_settings_set_case_sensitive(settings: string, enabled: int)
+extern fn gtk_source_search_settings_get_case_sensitive(settings: string) -> int
+extern fn gtk_source_search_settings_set_at_word_boundaries(settings: string, enabled: int)
+extern fn gtk_source_search_settings_get_at_word_boundaries(settings: string) -> int
+extern fn gtk_source_search_settings_set_wrap_around(settings: string, enabled: int)
+extern fn gtk_source_search_settings_get_wrap_around(settings: string) -> int
+extern fn gtk_source_search_settings_set_regex_enabled(settings: string, enabled: int)
+extern fn gtk_source_search_settings_get_regex_enabled(settings: string) -> int
+extern fn gtk_source_search_settings_set_visible_only(settings: string, enabled: int)
+extern fn gtk_source_search_settings_get_visible_only(settings: string) -> int
+extern fn gtk_source_search_context_new(buffer: string, settings: string) -> string
+extern fn gtk_source_search_context_get_buffer(search: string) -> string
+extern fn gtk_source_search_context_get_settings(search: string) -> string
+extern fn gtk_source_search_context_get_highlight(search: string) -> int
+extern fn gtk_source_search_context_set_highlight(search: string, highlight: int)
+extern fn gtk_source_search_context_get_occurrences_count(search: string) -> int
+extern fn gtk_source_search_context_get_occurrence_position(search: string, start: *TextIter, end: *TextIter) -> int
+extern fn gtk_source_search_context_get_regex_error(search: string) -> string
+extern fn gtk_source_search_context_forward(search: string, iter: *TextIter, matchStart: *TextIter, matchEnd: *TextIter, wrapped: *int) -> int
+extern fn gtk_source_search_context_backward(search: string, iter: *TextIter, matchStart: *TextIter, matchEnd: *TextIter, wrapped: *int) -> int
+extern fn gtk_source_search_context_forward_async(search: string, iter: *TextIter, cancellable: string, cb: string, data: string)
+extern fn gtk_source_search_context_forward_finish(search: string, result: string, matchStart: *TextIter, matchEnd: *TextIter, wrapped: *int, err: *int64) -> int
+extern fn gtk_source_search_context_backward_async(search: string, iter: *TextIter, cancellable: string, cb: string, data: string)
+extern fn gtk_source_search_context_backward_finish(search: string, result: string, matchStart: *TextIter, matchEnd: *TextIter, wrapped: *int, err: *int64) -> int
+extern fn gtk_source_search_context_replace(search: string, matchStart: *TextIter, matchEnd: *TextIter, replacement: string, replacementLen: int, err: *int64) -> int
+extern fn gtk_source_search_context_replace_all(search: string, replacement: string, replacementLen: int, err: *int64) -> int
+
+// whitespace drawer
+extern fn gtk_source_space_drawer_new() -> string
+extern fn gtk_source_space_drawer_get_types_for_locations(drawer: string, locations: int) -> int
+extern fn gtk_source_space_drawer_set_types_for_locations(drawer: string, locations: int, types: int)
+extern fn gtk_source_space_drawer_get_enable_matrix(drawer: string) -> int
+extern fn gtk_source_space_drawer_set_enable_matrix(drawer: string, enable: int)
+
+// gutters, renderers, marks, and mark attributes
+extern fn gtk_source_gutter_get_view(gutter: string) -> string
+extern fn gtk_source_gutter_insert(gutter: string, renderer: string, position: int) -> int
+extern fn gtk_source_gutter_reorder(gutter: string, renderer: string, position: int)
+extern fn gtk_source_gutter_remove(gutter: string, renderer: string)
+extern fn gtk_source_gutter_renderer_get_buffer(renderer: string) -> string
+extern fn gtk_source_gutter_renderer_get_view(renderer: string) -> string
+extern fn gtk_source_gutter_renderer_set_alignment_mode(renderer: string, mode: int)
+extern fn gtk_source_gutter_renderer_get_alignment_mode(renderer: string) -> int
+extern fn gtk_source_gutter_renderer_set_xpad(renderer: string, pad: int)
+extern fn gtk_source_gutter_renderer_get_xpad(renderer: string) -> int
+extern fn gtk_source_gutter_renderer_set_ypad(renderer: string, pad: int)
+extern fn gtk_source_gutter_renderer_get_ypad(renderer: string) -> int
+extern fn gtk_source_gutter_renderer_text_new() -> string
+extern fn gtk_source_gutter_renderer_text_set_text(renderer: string, text: string, length: int)
+extern fn gtk_source_gutter_renderer_text_set_markup(renderer: string, markup: string, length: int)
+extern fn gtk_source_gutter_renderer_pixbuf_new() -> string
+extern fn gtk_source_gutter_renderer_pixbuf_set_icon_name(renderer: string, iconName: string)
+extern fn gtk_source_gutter_renderer_pixbuf_get_icon_name(renderer: string) -> string
+extern fn gtk_source_mark_new(name: string, category: string) -> string
+extern fn gtk_source_mark_get_category(mark: string) -> string
+extern fn gtk_source_mark_next(mark: string, category: string) -> string
+extern fn gtk_source_mark_prev(mark: string, category: string) -> string
+extern fn gtk_source_mark_attributes_new() -> string
+extern fn gtk_source_mark_attributes_set_icon_name(attributes: string, iconName: string)
+extern fn gtk_source_mark_attributes_get_icon_name(attributes: string) -> string
+extern fn gtk_source_mark_attributes_set_background(attributes: string, background: *RGBA)
+extern fn gtk_source_mark_attributes_get_background(attributes: string, background: *RGBA) -> int
+extern fn gtk_source_mark_attributes_get_tooltip_text(attributes: string, mark: string) -> string
+extern fn gtk_source_mark_attributes_get_tooltip_markup(attributes: string, mark: string) -> string
+
+// minimap
+extern fn gtk_source_map_new() -> string
+extern fn gtk_source_map_set_view(minimap: string, view: string)
+extern fn gtk_source_map_get_view(minimap: string) -> string
+
+// completion and built-in providers
+extern fn gtk_source_completion_get_view(completion: string) -> string
+extern fn gtk_source_completion_get_buffer(completion: string) -> string
+extern fn gtk_source_completion_show(completion: string)
+extern fn gtk_source_completion_hide(completion: string)
+extern fn gtk_source_completion_add_provider(completion: string, provider: string)
+extern fn gtk_source_completion_remove_provider(completion: string, provider: string)
+extern fn gtk_source_completion_block_interactive(completion: string)
+extern fn gtk_source_completion_unblock_interactive(completion: string)
+extern fn gtk_source_completion_get_page_size(completion: string) -> int
+extern fn gtk_source_completion_set_page_size(completion: string, size: int)
+extern fn gtk_source_completion_fuzzy_match(haystack: string, casefoldNeedle: string, prio: *int) -> int
+extern fn gtk_source_completion_words_new(title: string) -> string
+extern fn gtk_source_completion_words_register(words: string, buffer: string)
+extern fn gtk_source_completion_words_unregister(words: string, buffer: string)
+extern fn gtk_source_completion_snippets_new() -> string
+
+// snippets
+extern fn gtk_source_snippet_new(trigger: string, languageID: string) -> string
+extern fn gtk_source_snippet_new_parsed(text: string, err: *int64) -> string
+extern fn gtk_source_snippet_copy(snippet: string) -> string
+extern fn gtk_source_snippet_get_name(snippet: string) -> string
+extern fn gtk_source_snippet_set_name(snippet: string, name: string)
+extern fn gtk_source_snippet_get_trigger(snippet: string) -> string
+extern fn gtk_source_snippet_set_trigger(snippet: string, trigger: string)
+extern fn gtk_source_snippet_get_language_id(snippet: string) -> string
+extern fn gtk_source_snippet_set_language_id(snippet: string, languageID: string)
+extern fn gtk_source_snippet_get_description(snippet: string) -> string
+extern fn gtk_source_snippet_set_description(snippet: string, description: string)
+extern fn gtk_source_snippet_add_chunk(snippet: string, chunk: string)
+extern fn gtk_source_snippet_get_n_chunks(snippet: string) -> int
+extern fn gtk_source_snippet_get_focus_position(snippet: string) -> int
+extern fn gtk_source_snippet_get_nth_chunk(snippet: string, nth: int) -> string
+extern fn gtk_source_snippet_chunk_new() -> string
+extern fn gtk_source_snippet_chunk_copy(chunk: string) -> string
+extern fn gtk_source_snippet_chunk_get_spec(chunk: string) -> string
+extern fn gtk_source_snippet_chunk_set_spec(chunk: string, spec: string)
+extern fn gtk_source_snippet_chunk_get_focus_position(chunk: string) -> int
+extern fn gtk_source_snippet_chunk_set_focus_position(chunk: string, position: int)
+extern fn gtk_source_snippet_chunk_get_text(chunk: string) -> string
+extern fn gtk_source_snippet_chunk_set_text(chunk: string, text: string)
+extern fn gtk_source_snippet_chunk_get_text_set(chunk: string) -> int
+extern fn gtk_source_snippet_chunk_set_text_set(chunk: string, textSet: int)
+extern fn gtk_source_snippet_chunk_get_tooltip_text(chunk: string) -> string
+extern fn gtk_source_snippet_chunk_set_tooltip_text(chunk: string, text: string)
+extern fn gtk_source_snippet_manager_get_default() -> string
+extern fn gtk_source_snippet_manager_get_search_path(manager: string) -> string
+extern fn gtk_source_snippet_manager_set_search_path(manager: string, dirs: string)
+extern fn gtk_source_snippet_manager_get_snippet(manager: string, groupName: string, languageID: string, trigger: string) -> string
+extern fn gtk_source_snippet_manager_list_groups(manager: string) -> string
+
+// encodings and file load/save
+extern fn gtk_source_encoding_get_utf8() -> string
+extern fn gtk_source_encoding_get_current() -> string
+extern fn gtk_source_encoding_get_all() -> string
+extern fn gtk_source_encoding_get_default_candidates() -> string
+extern fn gtk_source_encoding_get_from_charset(charset: string) -> string
+extern fn gtk_source_encoding_get_charset(encoding: string) -> string
+extern fn gtk_source_encoding_get_name(encoding: string) -> string
+extern fn gtk_source_encoding_to_string(encoding: string) -> string
+extern fn gtk_source_file_new() -> string
+extern fn gtk_source_file_get_location(file: string) -> string
+extern fn gtk_source_file_set_location(file: string, location: string)
+extern fn gtk_source_file_get_encoding(file: string) -> string
+extern fn gtk_source_file_get_newline_type(file: string) -> int
+extern fn gtk_source_file_get_compression_type(file: string) -> int
+extern fn gtk_source_file_check_file_on_disk(file: string)
+extern fn gtk_source_file_is_local(file: string) -> int
+extern fn gtk_source_file_is_externally_modified(file: string) -> int
+extern fn gtk_source_file_is_deleted(file: string) -> int
+extern fn gtk_source_file_is_readonly(file: string) -> int
+extern fn gtk_source_file_loader_new(buffer: string, file: string) -> string
+extern fn gtk_source_file_loader_get_buffer(loader: string) -> string
+extern fn gtk_source_file_loader_get_file(loader: string) -> string
+extern fn gtk_source_file_loader_get_location(loader: string) -> string
+extern fn gtk_source_file_loader_get_encoding(loader: string) -> string
+extern fn gtk_source_file_loader_get_newline_type(loader: string) -> int
+extern fn gtk_source_file_loader_get_compression_type(loader: string) -> int
+extern fn gtk_source_file_loader_set_candidate_encodings(loader: string, encodings: string)
+extern fn gtk_source_file_loader_load_async(loader: string, prio: int, cancellable: string, progressCB: string, progressData: string, progressNotify: string, cb: string, data: string)
+extern fn gtk_source_file_loader_load_finish(loader: string, result: string, err: *int64) -> int
+extern fn gtk_source_file_saver_new(buffer: string, file: string) -> string
+extern fn gtk_source_file_saver_new_with_target(buffer: string, file: string, target: string) -> string
+extern fn gtk_source_file_saver_get_buffer(saver: string) -> string
+extern fn gtk_source_file_saver_get_file(saver: string) -> string
+extern fn gtk_source_file_saver_get_location(saver: string) -> string
+extern fn gtk_source_file_saver_set_encoding(saver: string, encoding: string)
+extern fn gtk_source_file_saver_get_encoding(saver: string) -> string
+extern fn gtk_source_file_saver_set_newline_type(saver: string, newlineType: int)
+extern fn gtk_source_file_saver_get_newline_type(saver: string) -> int
+extern fn gtk_source_file_saver_set_compression_type(saver: string, compressionType: int)
+extern fn gtk_source_file_saver_get_compression_type(saver: string) -> int
+extern fn gtk_source_file_saver_set_flags(saver: string, flags: int)
+extern fn gtk_source_file_saver_get_flags(saver: string) -> int
+extern fn gtk_source_file_saver_save_async(saver: string, prio: int, cancellable: string, progressCB: string, progressData: string, progressNotify: string, cb: string, data: string)
+extern fn gtk_source_file_saver_save_finish(saver: string, result: string, err: *int64) -> int
+
+// --- constants ---
+
+// GtkSourceSmartHomeEndType values.
+pub const SmartHomeEndDisabled = 0
+pub const SmartHomeEndBefore = 1
+pub const SmartHomeEndAfter = 2
+pub const SmartHomeEndAlways = 3
+
+// GtkSourceBackgroundPatternType values.
+pub const BackgroundPatternNone = 0
+pub const BackgroundPatternGrid = 1
+
+// GtkTextWindowType values accepted by ViewGutter.
+pub const TextWindowLeft = 3
+pub const TextWindowRight = 4
+
+// Built-in gutter renderer positions.
+pub const GutterPositionLines = -30
+pub const GutterPositionMarks = -20
+
+// GtkSourceGutterRendererAlignmentMode values.
+pub const GutterRendererAlignCell = 0
+pub const GutterRendererAlignFirst = 1
+pub const GutterRendererAlignLast = 2
+
+// GtkSourceChangeCaseType values.
+pub const ChangeCaseLower = 0
+pub const ChangeCaseUpper = 1
+pub const ChangeCaseToggle = 2
+pub const ChangeCaseTitle = 3
+
+// GtkSourceSortFlags values. SortFilename requires GtkSourceView 5.16;
+// BufferSortLines masks it out on older runtimes.
+pub const SortNone = 0
+pub const SortCaseSensitive = 1
+pub const SortReverseOrder = 2
+pub const SortRemoveDuplicates = 4
+pub const SortFilename = 8
+
+// GtkSourceSpaceLocationFlags values.
+pub const SpaceLocationNone = 0
+pub const SpaceLocationLeading = 1
+pub const SpaceLocationInsideText = 2
+pub const SpaceLocationTrailing = 4
+pub const SpaceLocationAll = 7
+
+// GtkSourceSpaceTypeFlags values.
+pub const SpaceTypeNone = 0
+pub const SpaceTypeSpace = 1
+pub const SpaceTypeTab = 2
+pub const SpaceTypeNewline = 4
+pub const SpaceTypeNbsp = 8
+pub const SpaceTypeAll = 15
+
+// GtkSourceCompressionType values.
+pub const CompressionNone = 0
+pub const CompressionGzip = 1
+
+// GtkSourceNewlineType values.
+pub const NewlineLF = 0
+pub const NewlineCR = 1
+pub const NewlineCRLF = 2
+
+// GtkSourceFileSaverFlags values.
+pub const FileSaverNone = 0
+pub const FileSaverIgnoreInvalidChars = 1
+pub const FileSaverIgnoreModificationTime = 2
+pub const FileSaverCreateBackup = 4
+
+// TextIter is a caller-allocated stand-in for GtkTextIter, matching
+// the C struct's exact 80-byte layout. See the gnome module for the
+// detailed layout notes; duplicating it keeps this module independently
+// importable while all manipulation remains internal.
+struct TextIter {
+    d1: int64
+    d2: int64
+    d3: int
+    d4: int
+    d5: int
+    d6: int
+    d7: int
+    d8: int
+    d9: int64
+    d10: int64
+    d11: int
+    d12: int
+    d13: int
+    d14: int64
+}
+
+// SearchMatch describes a synchronous search result in character
+// offsets. End is exclusive. Wrapped reports whether the search wrapped
+// around the buffer boundary, even when Found is false.
+pub struct SearchMatch {
+    Found: bool
+    Start: int
+    End: int
+    Wrapped: bool
+}
+
+// RGBA is opaque caller storage matching GTK 4's GdkRGBA layout (four
+// 32-bit IEEE-754 channels). Skink's public `float` type is 64-bit, so
+// these bit fields are not direct channel values; construct colors with
+// RGBAParse and inspect them with RGBAToString.
+pub struct RGBA {
+    RedBits: int
+    GreenBits: int
+    BlueBits: int
+    AlphaBits: int
+}
+
+// --- internal helpers ---
+
+// b2i converts a Skink bool to a C gboolean int.
+fn b2i(b: bool) -> int {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+// nullp returns a genuine NULL pointer. Skink's "" literal is a pointer
+// to a NUL byte rather than NULL, so it is unsuitable for nullable C
+// parameters.
+fn nullp() -> string {
+    return string(int64(0))
+}
+
+// NullHandle returns a genuine NULL object handle for nullable object
+// parameters. Do not use Skink's "" literal for this purpose: it is a
+// pointer to a NUL byte, not NULL. Test returned handles with
+// int64(handle) == 0 rather than string equality.
+pub fn NullHandle() -> string {
+    return nullp()
+}
+
+// nullable maps empty strings to NULL for optional C string parameters.
+fn nullable(s: string) -> string {
+    if str.Len(s) == 0 {
+        return nullp()
+    }
+    return s
+}
+
+// dup copies a GTK-owned const char* into Skink-managed memory so
+// callers receive an owned string regardless of getter ownership.
+fn dup(s: string) -> string {
+    if int64(s) == 0 {
+        return ""
+    }
+    n := int(libc.strlen(s))
+    out := libc.calloc(n + 1, 1)
+    libc.memcpy(out, s, int64(n))
+    return out
+}
+
+// copyFree copies an owned gchar*, frees the original with g_free,
+// and returns the Skink-owned copy.
+fn copyFree(s: string) -> string {
+    out := dup(s)
+    if int64(s) != 0 {
+        g_free(s)
+    }
+    return out
+}
+
+// strArray builds a NULL-terminated char** from a Skink string slice.
+fn strArray(items: []string) -> string {
+    n := len(items)
+    buf := libc.calloc(n + 1, 8)
+    for i := 0; i < n; i = i + 1 {
+        // Copy through a local because slice literals can carry cap=0.
+        s := items[i]
+        slot := string(int64(buf) + int64(i * 8))
+        libc.memcpy(slot, string(int64(&s)), int64(8))
+    }
+    return buf
+}
+
+// strvCopy copies a borrowed or owned NULL-terminated char** into a
+// Skink string slice. It does not free the input.
+fn strvCopy(items: string) -> []string {
+    var out []string
+    if int64(items) == 0 {
+        return out
+    }
+    i := 0
+    for {
+        slot := string(int64(items) + int64(i * 8))
+        var ptr int64 = int64(0)
+        libc.memcpy(string(int64(&ptr)), slot, int64(8))
+        if ptr == int64(0) {
+            break
+        }
+        out = append(out, dup(string(ptr)))
+        i = i + 1
+    }
+    return out
+}
+
+// strvCopyFree copies an owned NULL-terminated char** and releases it
+// with g_strfreev, as required for newly allocated GtkSourceView arrays.
+fn strvCopyFree(items: string) -> []string {
+    out := strvCopy(items)
+    if int64(items) != 0 {
+        g_strfreev(items)
+    }
+    return out
+}
+
+// strvCopyFreeContainer copies a NULL-terminated array whose elements
+// remain owned by GtkSourceView while only the array container must be
+// released with g_free (used by SnippetManagerListGroups).
+fn strvCopyFreeContainer(items: string) -> []string {
+    out := strvCopy(items)
+    if int64(items) != 0 {
+        g_free(items)
+    }
+    return out
+}
+
+// objectSListCopyFree copies borrowed object pointers out of an owned
+// GSList and releases the list container. GSList is two pointers
+// (data,next) on the supported 64-bit GLib ABIs.
+fn objectSListCopyFree(list: string) -> []string {
+    var out []string
+    node := int64(list)
+    for node != int64(0) {
+        var dataPtr int64 = int64(0)
+        var nextPtr int64 = int64(0)
+        libc.memcpy(string(int64(&dataPtr)), string(node), int64(8))
+        libc.memcpy(string(int64(&nextPtr)), string(node + int64(8)), int64(8))
+        if dataPtr != int64(0) {
+            out = append(out, string(dataPtr))
+        }
+        node = nextPtr
+    }
+    if int64(list) != 0 {
+        g_slist_free(list)
+    }
+    return out
+}
+
+// objectSList builds a temporary GSList containing borrowed object
+// pointers. The caller must free the list container with g_slist_free
+// after the GTK function has copied or consumed it.
+fn objectSList(items: []string) -> string {
+    list := string(int64(0))
+    for i := 0; i < len(items); i = i + 1 {
+        list = g_slist_append(list, items[i])
+    }
+    return list
+}
+
+// iterAtOffset materializes a GtkTextIter at a character offset.
+fn iterAtOffset(buffer: string, offset: int) -> TextIter {
+    var iter TextIter
+    gtk_text_buffer_get_iter_at_offset(buffer, &iter, offset)
+    return iter
+}
+
+// iterRange converts two character offsets into GtkTextIter storage.
+fn iterRange(buffer: string, startOffset: int, endOffset: int) -> (TextIter, TextIter) {
+    start := iterAtOffset(buffer, startOffset)
+    end := iterAtOffset(buffer, endOffset)
+    return start, end
+}
+
+// errorMessage extracts the message field from a GError. On x86_64
+// GError is guint32 domain, gint code, padding, then gchar* message at
+// byte offset 8. GtkSourceView-supported Linux ABIs use this layout.
+fn errorMessage(err: string) -> string {
+    if int64(err) == 0 {
+        return ""
+    }
+    var message int64 = int64(0)
+    libc.memcpy(string(int64(&message)), string(int64(err) + int64(8)), int64(8))
+    return dup(string(message))
+}
+
+// finishError converts a GError out-parameter into a Skink string and
+// frees the GLib error. Empty means success.
+fn finishError(err: int64) -> string {
+    if err == int64(0) {
+        return ""
+    }
+    out := errorMessage(string(err))
+    g_error_free(string(err))
+    if str.Len(out) == 0 {
+        return "operation failed"
+    }
+    return out
+}
+
+// cbPtrAsync extracts the C-callable code pointer from a Skink fn value
+// for GAsyncReadyCallback. The source object fills the closure's hidden
+// environment argument, result becomes the first Skink parameter, and
+// user_data becomes the second. See gnome.skink for the ABI convention.
+fn cbPtrAsync(cb: fn(string, string)) -> string {
+    var handle int64 = int64(0)
+    libc.memcpy(string(int64(&handle)), string(int64(&cb)), int64(8))
+    var code int64 = int64(0)
+    libc.memcpy(string(int64(&code)), string(handle), int64(8))
+    return string(code)
+}
+
+// itoa renders a small non-negative integer for Version.
+fn itoa(v: int) -> string {
+    if v == 0 {
+        return "0"
+    }
+    out := ""
+    for v > 0 {
+        out = str.Substr("0123456789", v % 10, 1) + out
+        v = v / 10
+    }
+    return out
+}
+
+// --- colors ---
+
+// RGBAParse parses a CSS-style color such as "red", "#4080C0", or
+// "rgba(64,128,192,0.5)" into GdkRGBA storage. The boolean result reports
+// whether parsing succeeded.
+pub fn RGBAParse(spec: string) -> (RGBA, bool) {
+    var color RGBA
+    ok := gdk_rgba_parse(&color, spec)
+    return color, ok != 0
+}
+
+// RGBAToString returns GTK's canonical CSS-style representation of color.
+pub fn RGBAToString(color: RGBA) -> string {
+    return copyFree(gdk_rgba_to_string(&color))
+}
+
+// --- initialization and version ---
+
+// Init initializes GTK and GtkSourceView. It is safe to call repeatedly.
+// The boolean is false on a headless/unavailable display; in that case
+// GtkSourceView initialization is skipped because upstream initialization
+// currently queries the display's icon theme and is not headless-safe.
+// Display-independent buffers/managers generally still work, while widget
+// creation must be gated separately with gnome.InitCheck.
+pub fn Init() -> bool {
+    if gtk_init_check() == 0 || int64(gdk_display_get_default()) == 0 {
+        return false
+    }
+    gtk_source_init()
+    return true
+}
+
+// Finalize releases GtkSourceView singleton resources. It is intended
+// for memory debugging and should only be called when no source buffers,
+// views, managers, files, or completion objects remain in use.
+pub fn Finalize() {
+    gtk_source_finalize()
+}
+
+// CheckVersion reports whether the linked GtkSourceView runtime is at
+// least major.minor.micro.
+pub fn CheckVersion(major: int, minor: int, micro: int) -> bool {
+    return gtk_source_check_version(major, minor, micro) != 0
+}
+
+// Version returns the linked GtkSourceView version, for example "5.22.0".
+pub fn Version() -> string {
+    return itoa(gtk_source_get_major_version()) + "." + itoa(gtk_source_get_minor_version()) + "." + itoa(gtk_source_get_micro_version())
+}
+
+// MajorVersion returns the GtkSourceView major version (5).
+pub fn MajorVersion() -> int {
+    return gtk_source_get_major_version()
+}
+
+// MinorVersion returns the GtkSourceView minor version.
+pub fn MinorVersion() -> int {
+    return gtk_source_get_minor_version()
+}
+
+// MicroVersion returns the GtkSourceView micro version.
+pub fn MicroVersion() -> int {
+    return gtk_source_get_micro_version()
+}
+
+// --- languages and language manager ---
+
+// LanguageId returns a language's stable id, such as "python".
+pub fn LanguageId(language: string) -> string {
+    return dup(gtk_source_language_get_id(language))
+}
+
+// LanguageName returns a language's display name.
+pub fn LanguageName(language: string) -> string {
+    return dup(gtk_source_language_get_name(language))
+}
+
+// LanguageSection returns the menu/section grouping for a language.
+pub fn LanguageSection(language: string) -> string {
+    return dup(gtk_source_language_get_section(language))
+}
+
+// LanguageHidden reports whether the language is hidden from user-facing
+// language pickers.
+pub fn LanguageHidden(language: string) -> bool {
+    return gtk_source_language_get_hidden(language) != 0
+}
+
+// LanguageMetadata returns a named metadata value, or "" when absent.
+pub fn LanguageMetadata(language: string, name: string) -> string {
+    return dup(gtk_source_language_get_metadata(language, name))
+}
+
+// LanguageMimeTypes returns MIME types associated with the language.
+pub fn LanguageMimeTypes(language: string) -> []string {
+    return strvCopyFree(gtk_source_language_get_mime_types(language))
+}
+
+// LanguageGlobs returns filename globs associated with the language.
+pub fn LanguageGlobs(language: string) -> []string {
+    return strvCopyFree(gtk_source_language_get_globs(language))
+}
+
+// LanguageStyleIds returns style ids defined by the language definition.
+pub fn LanguageStyleIds(language: string) -> []string {
+    return strvCopyFree(gtk_source_language_get_style_ids(language))
+}
+
+// LanguageStyleName returns the display name for a style id.
+pub fn LanguageStyleName(language: string, styleID: string) -> string {
+    return dup(gtk_source_language_get_style_name(language, styleID))
+}
+
+// LanguageStyleFallback returns the fallback style id for styleID.
+pub fn LanguageStyleFallback(language: string, styleID: string) -> string {
+    return dup(gtk_source_language_get_style_fallback(language, styleID))
+}
+
+// LanguageManagerNew creates an independent language manager. Most
+// applications should use LanguageManagerDefault instead.
+pub fn LanguageManagerNew() -> string {
+    return gtk_source_language_manager_new()
+}
+
+// LanguageManagerDefault returns the shared language manager singleton.
+// The returned object is borrowed and must not be unreffed.
+pub fn LanguageManagerDefault() -> string {
+    return gtk_source_language_manager_get_default()
+}
+
+// LanguageManagerGetLanguage looks up a language by id. It returns a
+// borrowed handle, or a NULL handle when the id is unknown.
+pub fn LanguageManagerGetLanguage(manager: string, id: string) -> string {
+    return gtk_source_language_manager_get_language(manager, id)
+}
+
+// LanguageManagerGuessLanguage guesses a language from a filename and
+// optional content type. Pass an empty contentType to guess by filename
+// alone. The returned language is borrowed, or a NULL handle when unknown.
+pub fn LanguageManagerGuessLanguage(manager: string, filename: string, contentType: string) -> string {
+    return gtk_source_language_manager_guess_language(manager, nullable(filename), nullable(contentType))
+}
+
+// LanguageManagerLanguageIds returns all available language ids, sorted
+// by display name. The underlying array is borrowed but is copied here.
+pub fn LanguageManagerLanguageIds(manager: string) -> []string {
+    return strvCopy(gtk_source_language_manager_get_language_ids(manager))
+}
+
+// LanguageManagerSearchPath returns the language definition directories.
+pub fn LanguageManagerSearchPath(manager: string) -> []string {
+    return strvCopy(gtk_source_language_manager_get_search_path(manager))
+}
+
+// LanguageManagerSetSearchPath replaces the language definition search
+// path. The manager copies the supplied list.
+pub fn LanguageManagerSetSearchPath(manager: string, dirs: []string) {
+    arr := strArray(dirs)
+    gtk_source_language_manager_set_search_path(manager, arr)
+    libc.free(arr)
+}
+
+// LanguageManagerAppendSearchPath appends a language definition
+// directory. Requires GtkSourceView 5.4 or newer.
+pub fn LanguageManagerAppendSearchPath(manager: string, path: string) {
+    gtk_source_language_manager_append_search_path(manager, path)
+}
+
+// LanguageManagerPrependSearchPath prepends a language definition
+// directory. Requires GtkSourceView 5.4 or newer.
+pub fn LanguageManagerPrependSearchPath(manager: string, path: string) {
+    gtk_source_language_manager_prepend_search_path(manager, path)
+}
+
+// --- style schemes ---
+
+// StyleSchemeId returns a style scheme's stable id, such as "Adwaita".
+pub fn StyleSchemeId(scheme: string) -> string {
+    return dup(gtk_source_style_scheme_get_id(scheme))
+}
+
+// StyleSchemeName returns a style scheme's display name.
+pub fn StyleSchemeName(scheme: string) -> string {
+    return dup(gtk_source_style_scheme_get_name(scheme))
+}
+
+// StyleSchemeDescription returns the scheme description.
+pub fn StyleSchemeDescription(scheme: string) -> string {
+    return dup(gtk_source_style_scheme_get_description(scheme))
+}
+
+// StyleSchemeFilename returns the XML file defining the scheme, or ""
+// when the scheme has no associated file.
+pub fn StyleSchemeFilename(scheme: string) -> string {
+    return dup(gtk_source_style_scheme_get_filename(scheme))
+}
+
+// StyleSchemeAuthors returns the scheme authors.
+pub fn StyleSchemeAuthors(scheme: string) -> []string {
+    return strvCopy(gtk_source_style_scheme_get_authors(scheme))
+}
+
+// StyleSchemeMetadata returns custom scheme metadata. Requires
+// GtkSourceView 5.4 or newer.
+pub fn StyleSchemeMetadata(scheme: string, name: string) -> string {
+    return dup(gtk_source_style_scheme_get_metadata(scheme, name))
+}
+
+// StyleSchemeManagerNew creates an independent style scheme manager.
+// Most applications should use StyleSchemeManagerDefault instead.
+pub fn StyleSchemeManagerNew() -> string {
+    return gtk_source_style_scheme_manager_new()
+}
+
+// StyleSchemeManagerDefault returns the shared style scheme manager
+// singleton. The returned object is borrowed and must not be unreffed.
+pub fn StyleSchemeManagerDefault() -> string {
+    return gtk_source_style_scheme_manager_get_default()
+}
+
+// StyleSchemeManagerGetScheme looks up a scheme by id. The returned
+// object is borrowed, or a NULL handle when the id is unknown.
+pub fn StyleSchemeManagerGetScheme(manager: string, id: string) -> string {
+    return gtk_source_style_scheme_manager_get_scheme(manager, id)
+}
+
+// StyleSchemeManagerSchemeIds returns all available style scheme ids.
+pub fn StyleSchemeManagerSchemeIds(manager: string) -> []string {
+    return strvCopy(gtk_source_style_scheme_manager_get_scheme_ids(manager))
+}
+
+// StyleSchemeManagerSearchPath returns style scheme directories.
+pub fn StyleSchemeManagerSearchPath(manager: string) -> []string {
+    return strvCopy(gtk_source_style_scheme_manager_get_search_path(manager))
+}
+
+// StyleSchemeManagerSetSearchPath replaces the style search path. The
+// manager copies the supplied list.
+pub fn StyleSchemeManagerSetSearchPath(manager: string, dirs: []string) {
+    arr := strArray(dirs)
+    gtk_source_style_scheme_manager_set_search_path(manager, arr)
+    libc.free(arr)
+}
+
+// StyleSchemeManagerAppendSearchPath appends a style scheme directory.
+pub fn StyleSchemeManagerAppendSearchPath(manager: string, path: string) {
+    gtk_source_style_scheme_manager_append_search_path(manager, path)
+}
+
+// StyleSchemeManagerPrependSearchPath prepends a style scheme directory.
+pub fn StyleSchemeManagerPrependSearchPath(manager: string, path: string) {
+    gtk_source_style_scheme_manager_prepend_search_path(manager, path)
+}
+
+// StyleSchemeManagerForceRescan rescans style scheme directories.
+pub fn StyleSchemeManagerForceRescan(manager: string) {
+    gtk_source_style_scheme_manager_force_rescan(manager)
+}
+
+// --- source buffers ---
+
+// BufferNew creates an empty GtkSourceBuffer with no custom tag table.
+// It is owned by the caller until a view or another owner references it.
+pub fn BufferNew() -> string {
+    return gtk_source_buffer_new(nullp())
+}
+
+// BufferNewWithLanguage creates a buffer initially using language. Pass
+// NullHandle() for no language, or use BufferSetLanguageID instead.
+pub fn BufferNewWithLanguage(language: string) -> string {
+    return gtk_source_buffer_new_with_language(language)
+}
+
+// BufferNewForLanguageID creates a buffer using a language id resolved
+// through the default language manager (for example "python" or "c").
+pub fn BufferNewForLanguageID(languageID: string) -> string {
+    lm := gtk_source_language_manager_get_default()
+    lang := gtk_source_language_manager_get_language(lm, languageID)
+    return gtk_source_buffer_new_with_language(lang)
+}
+
+// BufferSetLanguage attaches a borrowed language handle. Pass
+// NullHandle() to disable language highlighting.
+pub fn BufferSetLanguage(buffer: string, language: string) {
+    gtk_source_buffer_set_language(buffer, language)
+}
+
+// BufferSetLanguageID resolves and attaches a language id through the
+// default language manager. Unknown ids disable language highlighting.
+pub fn BufferSetLanguageID(buffer: string, languageID: string) {
+    lm := gtk_source_language_manager_get_default()
+    lang := gtk_source_language_manager_get_language(lm, languageID)
+    gtk_source_buffer_set_language(buffer, lang)
+}
+
+// BufferGetLanguage returns the buffer's borrowed language handle, or a
+// NULL handle when no language is attached.
+pub fn BufferGetLanguage(buffer: string) -> string {
+    return gtk_source_buffer_get_language(buffer)
+}
+
+// BufferLanguageID returns the attached language id, or "" for none.
+pub fn BufferLanguageID(buffer: string) -> string {
+    lang := gtk_source_buffer_get_language(buffer)
+    if int64(lang) == 0 {
+        return ""
+    }
+    return LanguageId(lang)
+}
+
+// BufferSetStyleScheme attaches a borrowed style scheme. Pass
+// NullHandle() to use the default theme styling.
+pub fn BufferSetStyleScheme(buffer: string, scheme: string) {
+    gtk_source_buffer_set_style_scheme(buffer, scheme)
+}
+
+// BufferSetStyleSchemeID resolves and attaches a style scheme id through
+// the default style scheme manager, for example "Adwaita" or "classic".
+pub fn BufferSetStyleSchemeID(buffer: string, schemeID: string) {
+    sm := gtk_source_style_scheme_manager_get_default()
+    scheme := gtk_source_style_scheme_manager_get_scheme(sm, schemeID)
+    gtk_source_buffer_set_style_scheme(buffer, scheme)
+}
+
+// BufferGetStyleScheme returns the buffer's borrowed style scheme, or a
+// NULL handle when no explicit scheme is attached.
+pub fn BufferGetStyleScheme(buffer: string) -> string {
+    return gtk_source_buffer_get_style_scheme(buffer)
+}
+
+// BufferStyleSchemeID returns the attached style scheme id, or "".
+pub fn BufferStyleSchemeID(buffer: string) -> string {
+    scheme := gtk_source_buffer_get_style_scheme(buffer)
+    if int64(scheme) == 0 {
+        return ""
+    }
+    return StyleSchemeId(scheme)
+}
+
+// BufferSetHighlightSyntax enables or disables syntax highlighting.
+pub fn BufferSetHighlightSyntax(buffer: string, enabled: bool) {
+    gtk_source_buffer_set_highlight_syntax(buffer, b2i(enabled))
+}
+
+// BufferGetHighlightSyntax reports whether syntax highlighting is on.
+pub fn BufferGetHighlightSyntax(buffer: string) -> bool {
+    return gtk_source_buffer_get_highlight_syntax(buffer) != 0
+}
+
+// BufferSetHighlightMatchingBrackets controls bracket-match highlighting.
+pub fn BufferSetHighlightMatchingBrackets(buffer: string, enabled: bool) {
+    gtk_source_buffer_set_highlight_matching_brackets(buffer, b2i(enabled))
+}
+
+// BufferGetHighlightMatchingBrackets reports bracket-match state.
+pub fn BufferGetHighlightMatchingBrackets(buffer: string) -> bool {
+    return gtk_source_buffer_get_highlight_matching_brackets(buffer) != 0
+}
+
+// BufferSetImplicitTrailingNewline controls whether the buffer treats the
+// end as having a trailing newline when saving or copying text.
+pub fn BufferSetImplicitTrailingNewline(buffer: string, enabled: bool) {
+    gtk_source_buffer_set_implicit_trailing_newline(buffer, b2i(enabled))
+}
+
+// BufferGetImplicitTrailingNewline returns the trailing-newline setting.
+pub fn BufferGetImplicitTrailingNewline(buffer: string) -> bool {
+    return gtk_source_buffer_get_implicit_trailing_newline(buffer) != 0
+}
+
+// BufferLoading reports whether a GtkSourceFileLoader is loading the
+// buffer. Requires GtkSourceView 5.10 or newer.
+pub fn BufferLoading(buffer: string) -> bool {
+    return gtk_source_buffer_get_loading(buffer) != 0
+}
+
+// BufferEnsureHighlight synchronously highlights the character-offset
+// range [startOffset,endOffset). Useful before querying context classes.
+pub fn BufferEnsureHighlight(buffer: string, startOffset: int, endOffset: int) {
+    start, end := iterRange(buffer, startOffset, endOffset)
+    gtk_source_buffer_ensure_highlight(buffer, &start, &end)
+}
+
+// BufferBeginUserAction starts grouping a sequence of programmatic edits
+// as one undoable user action. Prefer BufferAppend/insertion-style edits
+// inside the group; gtk_text_buffer_set_text uses internal irreversible
+// action markers and is not suitable for manually nested user actions.
+pub fn BufferBeginUserAction(buffer: string) {
+    gtk_text_buffer_begin_user_action(buffer)
+}
+
+// BufferEndUserAction closes a group opened by BufferBeginUserAction.
+pub fn BufferEndUserAction(buffer: string) {
+    gtk_text_buffer_end_user_action(buffer)
+}
+
+// BufferUndo undoes one user action.
+pub fn BufferUndo(buffer: string) {
+    gtk_text_buffer_undo(buffer)
+}
+
+// BufferRedo redoes one user action.
+pub fn BufferRedo(buffer: string) {
+    gtk_text_buffer_redo(buffer)
+}
+
+// BufferCanUndo reports whether undo is currently possible.
+pub fn BufferCanUndo(buffer: string) -> bool {
+    return gtk_text_buffer_get_can_undo(buffer) != 0
+}
+
+// BufferCanRedo reports whether redo is currently possible.
+pub fn BufferCanRedo(buffer: string) -> bool {
+    return gtk_text_buffer_get_can_redo(buffer) != 0
+}
+
+// BufferSetUndoEnabled enables or disables undo recording.
+pub fn BufferSetUndoEnabled(buffer: string, enabled: bool) {
+    gtk_text_buffer_set_enable_undo(buffer, b2i(enabled))
+}
+
+// BufferUndoEnabled reports whether undo recording is enabled.
+pub fn BufferUndoEnabled(buffer: string) -> bool {
+    return gtk_text_buffer_get_enable_undo(buffer) != 0
+}
+
+// BufferSetModified marks the buffer modified or unmodified.
+pub fn BufferSetModified(buffer: string, modified: bool) {
+    gtk_text_buffer_set_modified(buffer, b2i(modified))
+}
+
+// BufferModified reports whether the buffer has unsaved changes.
+pub fn BufferModified(buffer: string) -> bool {
+    return gtk_text_buffer_get_modified(buffer) != 0
+}
+
+// BufferInsertAtOffset inserts UTF-8 text at a character offset. The
+// insertion participates in normal GtkTextBuffer undo grouping.
+pub fn BufferInsertAtOffset(buffer: string, offset: int, text: string) {
+    iter := iterAtOffset(buffer, offset)
+    gtk_text_buffer_insert(buffer, &iter, text, -1)
+}
+
+// BufferDeleteRange deletes the character-offset range [start,end).
+pub fn BufferDeleteRange(buffer: string, startOffset: int, endOffset: int) {
+    start, end := iterRange(buffer, startOffset, endOffset)
+    gtk_text_buffer_delete(buffer, &start, &end)
+}
+
+// BufferGetTextRange returns an owned copy of the character-offset range
+// [start,end), including hidden text.
+pub fn BufferGetTextRange(buffer: string, startOffset: int, endOffset: int) -> string {
+    start, end := iterRange(buffer, startOffset, endOffset)
+    return copyFree(gtk_text_buffer_get_text(buffer, &start, &end, 1))
+}
+
+// BufferPlaceCursor moves the insertion cursor and collapses the
+// selection to offset.
+pub fn BufferPlaceCursor(buffer: string, offset: int) {
+    iter := iterAtOffset(buffer, offset)
+    gtk_text_buffer_place_cursor(buffer, &iter)
+}
+
+// BufferCursorOffset returns the insertion cursor's character offset.
+pub fn BufferCursorOffset(buffer: string) -> int {
+    var iter TextIter
+    gtk_text_buffer_get_iter_at_mark(buffer, &iter, gtk_text_buffer_get_insert(buffer))
+    return gtk_text_iter_get_offset(&iter)
+}
+
+// BufferLineForOffset returns the zero-based line containing offset.
+pub fn BufferLineForOffset(buffer: string, offset: int) -> int {
+    iter := iterAtOffset(buffer, offset)
+    return gtk_text_iter_get_line(&iter)
+}
+
+// BufferOffsetAtLine converts a zero-based line and line character
+// offset into an absolute character offset.
+pub fn BufferOffsetAtLine(buffer: string, line: int, lineOffset: int) -> int {
+    var iter TextIter
+    gtk_text_buffer_get_iter_at_line_offset(buffer, &iter, line, lineOffset)
+    return gtk_text_iter_get_offset(&iter)
+}
+
+// BufferHasSelection reports whether any text is selected.
+pub fn BufferHasSelection(buffer: string) -> bool {
+    return gtk_text_buffer_get_has_selection(buffer) != 0
+}
+
+// BufferSelectionOffsets returns the selection start and end character
+// offsets plus whether a selection exists. Start/end are -1 when false.
+pub fn BufferSelectionOffsets(buffer: string) -> (int, int, bool) {
+    var start TextIter
+    var end TextIter
+    if gtk_text_buffer_get_selection_bounds(buffer, &start, &end) == 0 {
+        return -1, -1, false
+    }
+    return gtk_text_iter_get_offset(&start), gtk_text_iter_get_offset(&end), true
+}
+
+// BufferSelectRange selects [startOffset,endOffset) and leaves the
+// insertion cursor at endOffset, matching normal shift-selection/editor
+// behavior.
+pub fn BufferSelectRange(buffer: string, startOffset: int, endOffset: int) {
+    start, end := iterRange(buffer, startOffset, endOffset)
+    gtk_text_buffer_select_range(buffer, &end, &start)
+}
+
+// BufferDeleteSelection deletes the current selection. interactive
+// controls whether the deletion is treated as a user action for undo;
+// defaultEditable follows GtkTextBuffer's editability fallback. Returns
+// whether text was deleted.
+pub fn BufferDeleteSelection(buffer: string, interactive: bool, defaultEditable: bool) -> bool {
+    return gtk_text_buffer_delete_selection(buffer, b2i(interactive), b2i(defaultEditable)) != 0
+}
+
+// BufferCreateMarkAtOffset creates a source mark at a character offset.
+// Empty name creates an anonymous mark; empty category matches the
+// GtkSourceView NULL-category convention. The returned mark is owned by
+// the buffer and must not be unreffed.
+pub fn BufferCreateMarkAtOffset(buffer: string, name: string, category: string, offset: int) -> string {
+    iter := iterAtOffset(buffer, offset)
+    return gtk_source_buffer_create_source_mark(buffer, nullable(name), nullable(category), &iter)
+}
+
+// BufferForwardMarkOffset moves from startOffset to the next source mark
+// in category and returns its character offset, or -1 when none exists.
+// An empty category searches across all categories.
+pub fn BufferForwardMarkOffset(buffer: string, startOffset: int, category: string) -> int {
+    iter := iterAtOffset(buffer, startOffset)
+    if gtk_source_buffer_forward_iter_to_source_mark(buffer, &iter, nullable(category)) == 0 {
+        return -1
+    }
+    return gtk_text_iter_get_offset(&iter)
+}
+
+// BufferBackwardMarkOffset moves from startOffset to the previous source
+// mark in category and returns its character offset, or -1.
+pub fn BufferBackwardMarkOffset(buffer: string, startOffset: int, category: string) -> int {
+    iter := iterAtOffset(buffer, startOffset)
+    if gtk_source_buffer_backward_iter_to_source_mark(buffer, &iter, nullable(category)) == 0 {
+        return -1
+    }
+    return gtk_text_iter_get_offset(&iter)
+}
+
+// BufferRemoveMarks removes source marks in category from the
+// character-offset range [startOffset,endOffset). Empty category removes
+// marks from all categories.
+pub fn BufferRemoveMarks(buffer: string, startOffset: int, endOffset: int, category: string) {
+    start, end := iterRange(buffer, startOffset, endOffset)
+    gtk_source_buffer_remove_source_marks(buffer, &start, &end, nullable(category))
+}
+
+// BufferMarksAtOffset returns the borrowed source marks at a character
+// offset. Empty category matches all categories. The slice is owned by
+// the caller, while the mark objects remain owned by the buffer.
+pub fn BufferMarksAtOffset(buffer: string, offset: int, category: string) -> []string {
+    iter := iterAtOffset(buffer, offset)
+    return objectSListCopyFree(gtk_source_buffer_get_source_marks_at_iter(buffer, &iter, nullable(category)))
+}
+
+// BufferMarksAtLine returns the borrowed source marks on a zero-based
+// line. Empty category matches all categories.
+pub fn BufferMarksAtLine(buffer: string, line: int, category: string) -> []string {
+    return objectSListCopyFree(gtk_source_buffer_get_source_marks_at_line(buffer, line, nullable(category)))
+}
+
+// BufferHasContextClassAtOffset reports whether the syntax highlighter
+// applies contextClass (such as "comment" or "string") at offset.
+pub fn BufferHasContextClassAtOffset(buffer: string, offset: int, contextClass: string) -> bool {
+    iter := iterAtOffset(buffer, offset)
+    return gtk_source_buffer_iter_has_context_class(buffer, &iter, contextClass) != 0
+}
+
+// BufferContextClassesAtOffset returns all highlighter context classes
+// active at a character offset.
+pub fn BufferContextClassesAtOffset(buffer: string, offset: int) -> []string {
+    iter := iterAtOffset(buffer, offset)
+    return strvCopyFree(gtk_source_buffer_get_context_classes_at_iter(buffer, &iter))
+}
+
+// BufferForwardContextClassToggle moves forward to the next position at
+// which contextClass turns on or off, returning its offset or -1.
+pub fn BufferForwardContextClassToggle(buffer: string, startOffset: int, contextClass: string) -> int {
+    iter := iterAtOffset(buffer, startOffset)
+    if gtk_source_buffer_iter_forward_to_context_class_toggle(buffer, &iter, contextClass) == 0 {
+        return -1
+    }
+    return gtk_text_iter_get_offset(&iter)
+}
+
+// BufferBackwardContextClassToggle moves backward to the previous
+// context-class toggle, returning its offset or -1.
+pub fn BufferBackwardContextClassToggle(buffer: string, startOffset: int, contextClass: string) -> int {
+    iter := iterAtOffset(buffer, startOffset)
+    if gtk_source_buffer_iter_backward_to_context_class_toggle(buffer, &iter, contextClass) == 0 {
+        return -1
+    }
+    return gtk_text_iter_get_offset(&iter)
+}
+
+// BufferChangeCase transforms a character-offset range using one of the
+// ChangeCase* constants.
+pub fn BufferChangeCase(buffer: string, startOffset: int, endOffset: int, caseType: int) {
+    start, end := iterRange(buffer, startOffset, endOffset)
+    gtk_source_buffer_change_case(buffer, caseType, &start, &end)
+}
+
+// BufferJoinLines joins lines in a character-offset range.
+pub fn BufferJoinLines(buffer: string, startOffset: int, endOffset: int) {
+    // GtkSourceView 5 can loop indefinitely when the end iterator is the
+    // exact buffer end after a trailing newline. Line joining is line-
+    // oriented, so moving the inclusive endpoint one character inside the
+    // final line preserves the intended range while avoiding that edge.
+    if endOffset == gtk_text_buffer_get_char_count(buffer) && endOffset > startOffset {
+        endOffset = endOffset - 1
+    }
+    start, end := iterRange(buffer, startOffset, endOffset)
+    gtk_source_buffer_join_lines(buffer, &start, &end)
+}
+
+// BufferSortLines sorts lines in a character-offset range using Sort*
+// flags and a zero-based sort column.
+pub fn BufferSortLines(buffer: string, startOffset: int, endOffset: int, flags: int, column: int) {
+    effectiveFlags := flags
+    if (effectiveFlags & SortFilename) != 0 && !CheckVersion(5, 16, 0) {
+        effectiveFlags = effectiveFlags - SortFilename
+    }
+    start, end := iterRange(buffer, startOffset, endOffset)
+    gtk_source_buffer_sort_lines(buffer, &start, &end, effectiveFlags, column)
+}
+
+// --- source views ---
+
+// ViewNew creates a GtkSourceView with a new empty GtkSourceBuffer.
+pub fn ViewNew() -> string {
+    return gtk_source_view_new()
+}
+
+// ViewNewWithBuffer creates a GtkSourceView displaying buffer. The view
+// references the buffer; callers may release their own reference after
+// the view is parented/retained according to normal GTK ownership rules.
+pub fn ViewNewWithBuffer(buffer: string) -> string {
+    return gtk_source_view_new_with_buffer(buffer)
+}
+
+// ViewGetBuffer returns the view's GtkSourceBuffer as a borrowed handle.
+// All gnome.TextBuffer* functions accept it.
+pub fn ViewGetBuffer(view: string) -> string {
+    return gtk_text_view_get_buffer(view)
+}
+
+// ViewSetShowLineNumbers controls display of line numbers.
+pub fn ViewSetShowLineNumbers(view: string, show: bool) {
+    gtk_source_view_set_show_line_numbers(view, b2i(show))
+}
+
+// ViewGetShowLineNumbers reports whether line numbers are shown.
+pub fn ViewGetShowLineNumbers(view: string) -> bool {
+    return gtk_source_view_get_show_line_numbers(view) != 0
+}
+
+// ViewSetShowLineMarks controls display of source-mark icons.
+pub fn ViewSetShowLineMarks(view: string, show: bool) {
+    gtk_source_view_set_show_line_marks(view, b2i(show))
+}
+
+// ViewGetShowLineMarks reports whether source-mark icons are shown.
+pub fn ViewGetShowLineMarks(view: string) -> bool {
+    return gtk_source_view_get_show_line_marks(view) != 0
+}
+
+// ViewSetHighlightCurrentLine controls current-line highlighting.
+pub fn ViewSetHighlightCurrentLine(view: string, highlight: bool) {
+    gtk_source_view_set_highlight_current_line(view, b2i(highlight))
+}
+
+// ViewGetHighlightCurrentLine reports current-line highlighting state.
+pub fn ViewGetHighlightCurrentLine(view: string) -> bool {
+    return gtk_source_view_get_highlight_current_line(view) != 0
+}
+
+// ViewSetShowRightMargin controls display of the right margin guide.
+pub fn ViewSetShowRightMargin(view: string, show: bool) {
+    gtk_source_view_set_show_right_margin(view, b2i(show))
+}
+
+// ViewGetShowRightMargin reports whether the right margin is shown.
+pub fn ViewGetShowRightMargin(view: string) -> bool {
+    return gtk_source_view_get_show_right_margin(view) != 0
+}
+
+// ViewSetRightMarginPosition sets the right margin character column.
+pub fn ViewSetRightMarginPosition(view: string, position: int) {
+    gtk_source_view_set_right_margin_position(view, position)
+}
+
+// ViewGetRightMarginPosition returns the right margin character column.
+pub fn ViewGetRightMarginPosition(view: string) -> int {
+    return gtk_source_view_get_right_margin_position(view)
+}
+
+// ViewSetTabWidth sets displayed tab width in characters.
+pub fn ViewSetTabWidth(view: string, width: int) {
+    gtk_source_view_set_tab_width(view, width)
+}
+
+// ViewGetTabWidth returns displayed tab width in characters.
+pub fn ViewGetTabWidth(view: string) -> int {
+    return gtk_source_view_get_tab_width(view)
+}
+
+// ViewSetIndentWidth sets indentation width in spaces. Use -1 for the
+// default tab-width-derived behavior.
+pub fn ViewSetIndentWidth(view: string, width: int) {
+    gtk_source_view_set_indent_width(view, width)
+}
+
+// ViewGetIndentWidth returns indentation width in spaces.
+pub fn ViewGetIndentWidth(view: string) -> int {
+    return gtk_source_view_get_indent_width(view)
+}
+
+// ViewSetAutoIndent controls automatic indentation on Enter.
+pub fn ViewSetAutoIndent(view: string, enabled: bool) {
+    gtk_source_view_set_auto_indent(view, b2i(enabled))
+}
+
+// ViewGetAutoIndent reports automatic indentation state.
+pub fn ViewGetAutoIndent(view: string) -> bool {
+    return gtk_source_view_get_auto_indent(view) != 0
+}
+
+// ViewSetInsertSpacesInsteadOfTabs controls space expansion for Tab.
+pub fn ViewSetInsertSpacesInsteadOfTabs(view: string, enabled: bool) {
+    gtk_source_view_set_insert_spaces_instead_of_tabs(view, b2i(enabled))
+}
+
+// ViewGetInsertSpacesInsteadOfTabs reports space expansion state.
+pub fn ViewGetInsertSpacesInsteadOfTabs(view: string) -> bool {
+    return gtk_source_view_get_insert_spaces_instead_of_tabs(view) != 0
+}
+
+// ViewSetIndentOnTab controls whether Tab indents a multi-line selection
+// instead of replacing it. Shift+Tab unindents when enabled.
+pub fn ViewSetIndentOnTab(view: string, enabled: bool) {
+    gtk_source_view_set_indent_on_tab(view, b2i(enabled))
+}
+
+// ViewGetIndentOnTab reports indent-on-tab state.
+pub fn ViewGetIndentOnTab(view: string) -> bool {
+    return gtk_source_view_get_indent_on_tab(view) != 0
+}
+
+// ViewIndentLines inserts one indentation level at the start of lines in
+// the character-offset range [startOffset,endOffset).
+pub fn ViewIndentLines(view: string, startOffset: int, endOffset: int) {
+    start, end := iterRange(gtk_text_view_get_buffer(view), startOffset, endOffset)
+    gtk_source_view_indent_lines(view, &start, &end)
+}
+
+// ViewUnindentLines removes one indentation level from lines in the
+// character-offset range [startOffset,endOffset).
+pub fn ViewUnindentLines(view: string, startOffset: int, endOffset: int) {
+    start, end := iterRange(gtk_text_view_get_buffer(view), startOffset, endOffset)
+    gtk_source_view_unindent_lines(view, &start, &end)
+}
+
+// ViewSetSmartBackspace controls deletion of indentation as a unit.
+pub fn ViewSetSmartBackspace(view: string, enabled: bool) {
+    gtk_source_view_set_smart_backspace(view, b2i(enabled))
+}
+
+// ViewGetSmartBackspace reports smart-backspace state.
+pub fn ViewGetSmartBackspace(view: string) -> bool {
+    return gtk_source_view_get_smart_backspace(view) != 0
+}
+
+// ViewSetSmartHomeEnd configures Home/End movement using SmartHomeEnd*.
+pub fn ViewSetSmartHomeEnd(view: string, mode: int) {
+    gtk_source_view_set_smart_home_end(view, mode)
+}
+
+// ViewGetSmartHomeEnd returns the SmartHomeEnd* mode.
+pub fn ViewGetSmartHomeEnd(view: string) -> int {
+    return gtk_source_view_get_smart_home_end(view)
+}
+
+// ViewSetBackgroundPattern sets the background pattern (BackgroundPattern*).
+pub fn ViewSetBackgroundPattern(view: string, pattern: int) {
+    gtk_source_view_set_background_pattern(view, pattern)
+}
+
+// ViewGetBackgroundPattern returns the BackgroundPattern* value.
+pub fn ViewGetBackgroundPattern(view: string) -> int {
+    return gtk_source_view_get_background_pattern(view)
+}
+
+// ViewSetEnableSnippets controls whether snippet expansion is active.
+pub fn ViewSetEnableSnippets(view: string, enabled: bool) {
+    gtk_source_view_set_enable_snippets(view, b2i(enabled))
+}
+
+// ViewGetEnableSnippets reports snippet expansion state.
+pub fn ViewGetEnableSnippets(view: string) -> bool {
+    return gtk_source_view_get_enable_snippets(view) != 0
+}
+
+// ViewVisualColumn returns the visual column at a character offset,
+// accounting for the view's configured tab width.
+pub fn ViewVisualColumn(view: string, offset: int) -> int {
+    iter := iterAtOffset(gtk_text_view_get_buffer(view), offset)
+    return gtk_source_view_get_visual_column(view, &iter)
+}
+
+// ViewCompletion returns the view's borrowed completion controller.
+pub fn ViewCompletion(view: string) -> string {
+    return gtk_source_view_get_completion(view)
+}
+
+// ViewHover returns the view's borrowed hover controller. Custom hover
+// providers currently require implementing a GObject interface in C and
+// are therefore outside this module's pure-Skink surface.
+pub fn ViewHover(view: string) -> string {
+    return gtk_source_view_get_hover(view)
+}
+
+// ViewGutter returns the borrowed left or right gutter. windowType must
+// be TextWindowLeft or TextWindowRight.
+pub fn ViewGutter(view: string, windowType: int) -> string {
+    return gtk_source_view_get_gutter(view, windowType)
+}
+
+// ViewSpaceDrawer returns the view's borrowed whitespace drawer.
+pub fn ViewSpaceDrawer(view: string) -> string {
+    return gtk_source_view_get_space_drawer(view)
+}
+
+// ViewSetMarkAttributes configures the icon/appearance and prio for
+// a source-mark category.
+pub fn ViewSetMarkAttributes(view: string, category: string, attributes: string, prio: int) {
+    gtk_source_view_set_mark_attributes(view, category, attributes, prio)
+}
+
+// ViewGetMarkAttributes returns the borrowed attributes and prio for
+// a source-mark category. The priority is -1 when the category has no
+// registered attributes.
+pub fn ViewGetMarkAttributes(view: string, category: string) -> (string, int) {
+    var prio int = -1
+    attrs := gtk_source_view_get_mark_attributes(view, category, &prio)
+    return attrs, prio
+}
+
+// ViewPushSnippetAtOffset inserts snippet at a character offset.
+pub fn ViewPushSnippetAtOffset(view: string, snippet: string, offset: int) {
+    iter := iterAtOffset(gtk_text_view_get_buffer(view), offset)
+    gtk_source_view_push_snippet(view, snippet, &iter)
+}
+
+// --- search and replace ---
+
+// SearchSettingsNew creates search settings with GtkSourceView defaults.
+pub fn SearchSettingsNew() -> string {
+    return gtk_source_search_settings_new()
+}
+
+// SearchSettingsSetText sets the search text or regex pattern. Empty
+// disables searching.
+pub fn SearchSettingsSetText(settings: string, text: string) {
+    gtk_source_search_settings_set_search_text(settings, nullable(text))
+}
+
+// SearchSettingsGetText returns the search text or regex pattern.
+pub fn SearchSettingsGetText(settings: string) -> string {
+    return dup(gtk_source_search_settings_get_search_text(settings))
+}
+
+// SearchSettingsSetCaseSensitive controls case sensitivity.
+pub fn SearchSettingsSetCaseSensitive(settings: string, enabled: bool) {
+    gtk_source_search_settings_set_case_sensitive(settings, b2i(enabled))
+}
+
+// SearchSettingsGetCaseSensitive reports case sensitivity.
+pub fn SearchSettingsGetCaseSensitive(settings: string) -> bool {
+    return gtk_source_search_settings_get_case_sensitive(settings) != 0
+}
+
+// SearchSettingsSetAtWordBoundaries restricts matches to word boundaries.
+pub fn SearchSettingsSetAtWordBoundaries(settings: string, enabled: bool) {
+    gtk_source_search_settings_set_at_word_boundaries(settings, b2i(enabled))
+}
+
+// SearchSettingsGetAtWordBoundaries reports word-boundary matching.
+pub fn SearchSettingsGetAtWordBoundaries(settings: string) -> bool {
+    return gtk_source_search_settings_get_at_word_boundaries(settings) != 0
+}
+
+// SearchSettingsSetWrapAround controls wrap-around searching.
+pub fn SearchSettingsSetWrapAround(settings: string, enabled: bool) {
+    gtk_source_search_settings_set_wrap_around(settings, b2i(enabled))
+}
+
+// SearchSettingsGetWrapAround reports wrap-around searching.
+pub fn SearchSettingsGetWrapAround(settings: string) -> bool {
+    return gtk_source_search_settings_get_wrap_around(settings) != 0
+}
+
+// SearchSettingsSetRegexEnabled controls regular-expression matching.
+pub fn SearchSettingsSetRegexEnabled(settings: string, enabled: bool) {
+    gtk_source_search_settings_set_regex_enabled(settings, b2i(enabled))
+}
+
+// SearchSettingsGetRegexEnabled reports regular-expression matching.
+pub fn SearchSettingsGetRegexEnabled(settings: string) -> bool {
+    return gtk_source_search_settings_get_regex_enabled(settings) != 0
+}
+
+// SearchSettingsSetVisibleOnly restricts matches to visible text when a
+// buffer uses invisible text tags. Requires GtkSourceView 5.12 or newer.
+pub fn SearchSettingsSetVisibleOnly(settings: string, enabled: bool) {
+    gtk_source_search_settings_set_visible_only(settings, b2i(enabled))
+}
+
+// SearchSettingsGetVisibleOnly reports visible-only matching. Requires
+// GtkSourceView 5.12 or newer.
+pub fn SearchSettingsGetVisibleOnly(settings: string) -> bool {
+    return gtk_source_search_settings_get_visible_only(settings) != 0
+}
+
+// SearchContextNew creates a search context for buffer. Pass
+// NullHandle() as settings for default settings. The context is
+// caller-owned.
+pub fn SearchContextNew(buffer: string, settings: string) -> string {
+    return gtk_source_search_context_new(buffer, settings)
+}
+
+// SearchContextGetBuffer returns the context's borrowed buffer.
+pub fn SearchContextGetBuffer(search: string) -> string {
+    return gtk_source_search_context_get_buffer(search)
+}
+
+// SearchContextGetSettings returns the context's borrowed settings.
+pub fn SearchContextGetSettings(search: string) -> string {
+    return gtk_source_search_context_get_settings(search)
+}
+
+// SearchContextSetHighlight controls match highlighting.
+pub fn SearchContextSetHighlight(search: string, enabled: bool) {
+    gtk_source_search_context_set_highlight(search, b2i(enabled))
+}
+
+// SearchContextGetHighlight reports match highlighting state.
+pub fn SearchContextGetHighlight(search: string) -> bool {
+    return gtk_source_search_context_get_highlight(search) != 0
+}
+
+// SearchContextOccurrencesCount returns the number of matches, 0 when
+// search is disabled, or -1 while the buffer has not been fully scanned.
+pub fn SearchContextOccurrencesCount(search: string) -> int {
+    return gtk_source_search_context_get_occurrences_count(search)
+}
+
+// SearchContextRegexError returns the current regex parse error message,
+// or "" when the regex is valid or regex search is not active.
+pub fn SearchContextRegexError(search: string) -> string {
+    return finishError(int64(gtk_source_search_context_get_regex_error(search)))
+}
+
+// searchDirection implements the synchronous offset-oriented search
+// wrappers. Backward searches interpret startOffset as the position at
+// which scanning begins, matching the GtkSourceView iter semantics.
+fn searchDirection(search: string, startOffset: int, forward: bool) -> SearchMatch {
+    buffer := gtk_source_search_context_get_buffer(search)
+    iter := iterAtOffset(buffer, startOffset)
+    var matchStart TextIter
+    var matchEnd TextIter
+    var wrappedInt int
+    found := 0
+    if forward {
+        found = gtk_source_search_context_forward(search, &iter, &matchStart, &matchEnd, &wrappedInt)
+    } else {
+        found = gtk_source_search_context_backward(search, &iter, &matchStart, &matchEnd, &wrappedInt)
+    }
+    result := SearchMatch{Found: found != 0, Start: -1, End: -1, Wrapped: wrappedInt != 0}
+    if found != 0 {
+        result.Start = gtk_text_iter_get_offset(&matchStart)
+        result.End = gtk_text_iter_get_offset(&matchEnd)
+    }
+    return result
+}
+
+// SearchForward synchronously searches forward from startOffset. It is
+// convenient for small/medium editor buffers; very large buffers may
+// block the UI while scanning.
+pub fn SearchForward(search: string, startOffset: int) -> SearchMatch {
+    return searchDirection(search, startOffset, true)
+}
+
+// SearchBackward synchronously searches backward from startOffset.
+pub fn SearchBackward(search: string, startOffset: int) -> SearchMatch {
+    return searchDirection(search, startOffset, false)
+}
+
+// SearchForwardAsync starts an asynchronous forward search without
+// cancellation. cb has shape fn(result: string, search: string) and must
+// call SearchForwardFinish.
+pub fn SearchForwardAsync(search: string, startOffset: int, cb: fn(string, string)) {
+    SearchForwardAsyncCancellable(search, startOffset, nullp(), cb)
+}
+
+// SearchForwardAsyncCancellable starts an asynchronous forward search.
+// Keep the search context, buffer, and callback fn value alive until the
+// callback runs.
+pub fn SearchForwardAsyncCancellable(search: string, startOffset: int, cancellable: string, cb: fn(string, string)) {
+    buffer := gtk_source_search_context_get_buffer(search)
+    iter := iterAtOffset(buffer, startOffset)
+    gtk_source_search_context_forward_async(search, &iter, cancellable, cbPtrAsync(cb), search)
+}
+
+// SearchBackwardAsync starts an asynchronous backward search without
+// cancellation. cb has shape fn(result: string, search: string) and must
+// call SearchBackwardFinish.
+pub fn SearchBackwardAsync(search: string, startOffset: int, cb: fn(string, string)) {
+    SearchBackwardAsyncCancellable(search, startOffset, nullp(), cb)
+}
+
+// SearchBackwardAsyncCancellable starts an asynchronous backward search.
+pub fn SearchBackwardAsyncCancellable(search: string, startOffset: int, cancellable: string, cb: fn(string, string)) {
+    buffer := gtk_source_search_context_get_buffer(search)
+    iter := iterAtOffset(buffer, startOffset)
+    gtk_source_search_context_backward_async(search, &iter, cancellable, cbPtrAsync(cb), search)
+}
+
+// searchFinish completes either asynchronous search direction and
+// normalizes the GtkTextIter outputs into character offsets.
+fn searchFinish(search: string, result: string, forward: bool) -> (SearchMatch, string) {
+    var matchStart TextIter
+    var matchEnd TextIter
+    var wrappedInt int
+    var err int64 = int64(0)
+    found := 0
+    if forward {
+        found = gtk_source_search_context_forward_finish(search, result, &matchStart, &matchEnd, &wrappedInt, &err)
+    } else {
+        found = gtk_source_search_context_backward_finish(search, result, &matchStart, &matchEnd, &wrappedInt, &err)
+    }
+    searchResult := SearchMatch{Found: found != 0, Start: -1, End: -1, Wrapped: wrappedInt != 0}
+    if found != 0 {
+        searchResult.Start = gtk_text_iter_get_offset(&matchStart)
+        searchResult.End = gtk_text_iter_get_offset(&matchEnd)
+    }
+    return searchResult, finishError(err)
+}
+
+// SearchForwardFinish completes an asynchronous forward search. The error
+// string is empty when the operation itself succeeded; Found separately
+// reports whether a match exists.
+pub fn SearchForwardFinish(search: string, result: string) -> (SearchMatch, string) {
+    return searchFinish(search, result, true)
+}
+
+// SearchBackwardFinish completes an asynchronous backward search.
+pub fn SearchBackwardFinish(search: string, result: string) -> (SearchMatch, string) {
+    return searchFinish(search, result, false)
+}
+
+// SearchOccurrencePosition returns the one-based ordinal position of the
+// match spanning [startOffset,endOffset), or 0 when it is not a match.
+pub fn SearchOccurrencePosition(search: string, startOffset: int, endOffset: int) -> int {
+    buffer := gtk_source_search_context_get_buffer(search)
+    start, end := iterRange(buffer, startOffset, endOffset)
+    return gtk_source_search_context_get_occurrence_position(search, &start, &end)
+}
+
+// SearchReplace replaces the match spanning [startOffset,endOffset).
+// It returns an error string on failure, or "" on success.
+pub fn SearchReplace(search: string, startOffset: int, endOffset: int, replacement: string) -> string {
+    buffer := gtk_source_search_context_get_buffer(search)
+    start, end := iterRange(buffer, startOffset, endOffset)
+    var err int64 = int64(0)
+    ok := gtk_source_search_context_replace(search, &start, &end, replacement, -1, &err)
+    if ok != 0 {
+        return ""
+    }
+    return finishError(err)
+}
+
+// SearchReplaceAll replaces all matches and returns the count plus an
+// error string. The error is empty on success.
+pub fn SearchReplaceAll(search: string, replacement: string) -> (int, string) {
+    var err int64 = int64(0)
+    count := gtk_source_search_context_replace_all(search, replacement, -1, &err)
+    return count, finishError(err)
+}
+
+// --- whitespace drawer ---
+
+// SpaceDrawerNew creates an independent whitespace drawer. Views already
+// own one; normally use ViewSpaceDrawer instead.
+pub fn SpaceDrawerNew() -> string {
+    return gtk_source_space_drawer_new()
+}
+
+// SpaceDrawerSetTypesForLocations selects which whitespace types are
+// drawn in locations selected by SpaceLocation* flags.
+pub fn SpaceDrawerSetTypesForLocations(drawer: string, locations: int, types: int) {
+    gtk_source_space_drawer_set_types_for_locations(drawer, locations, types)
+}
+
+// SpaceDrawerGetTypesForLocations returns whitespace types drawn in the
+// selected SpaceLocation* locations.
+pub fn SpaceDrawerGetTypesForLocations(drawer: string, locations: int) -> int {
+    return gtk_source_space_drawer_get_types_for_locations(drawer, locations)
+}
+
+// SpaceDrawerSetEnableMatrix controls matrix-based whitespace rendering.
+// This must be enabled before configured whitespace symbols are drawn.
+pub fn SpaceDrawerSetEnableMatrix(drawer: string, enabled: bool) {
+    gtk_source_space_drawer_set_enable_matrix(drawer, b2i(enabled))
+}
+
+// SpaceDrawerGetEnableMatrix reports matrix whitespace rendering state.
+pub fn SpaceDrawerGetEnableMatrix(drawer: string) -> bool {
+    return gtk_source_space_drawer_get_enable_matrix(drawer) != 0
+}
+
+// --- gutters, renderers, and marks ---
+
+// GutterGetView returns the source view owning gutter (borrowed).
+pub fn GutterGetView(gutter: string) -> string {
+    return gtk_source_gutter_get_view(gutter)
+}
+
+// GutterInsert inserts renderer at position. Positive and negative values
+// sort ascending; use GutterPositionLines/GutterPositionMarks as anchors.
+pub fn GutterInsert(gutter: string, renderer: string, position: int) -> bool {
+    return gtk_source_gutter_insert(gutter, renderer, position) != 0
+}
+
+// GutterReorder moves renderer to a new position in gutter.
+pub fn GutterReorder(gutter: string, renderer: string, position: int) {
+    gtk_source_gutter_reorder(gutter, renderer, position)
+}
+
+// GutterRemove removes renderer from gutter.
+pub fn GutterRemove(gutter: string, renderer: string) {
+    gtk_source_gutter_remove(gutter, renderer)
+}
+
+// GutterRendererGetBuffer returns the renderer's borrowed buffer.
+pub fn GutterRendererGetBuffer(renderer: string) -> string {
+    return gtk_source_gutter_renderer_get_buffer(renderer)
+}
+
+// GutterRendererGetView returns the renderer's borrowed view.
+pub fn GutterRendererGetView(renderer: string) -> string {
+    return gtk_source_gutter_renderer_get_view(renderer)
+}
+
+// GutterRendererSetAlignmentMode sets cell/first/last line alignment.
+pub fn GutterRendererSetAlignmentMode(renderer: string, mode: int) {
+    gtk_source_gutter_renderer_set_alignment_mode(renderer, mode)
+}
+
+// GutterRendererGetAlignmentMode returns the renderer alignment mode.
+pub fn GutterRendererGetAlignmentMode(renderer: string) -> int {
+    return gtk_source_gutter_renderer_get_alignment_mode(renderer)
+}
+
+// GutterRendererSetXPad sets horizontal renderer padding in pixels.
+pub fn GutterRendererSetXPad(renderer: string, padding: int) {
+    gtk_source_gutter_renderer_set_xpad(renderer, padding)
+}
+
+// GutterRendererGetXPad returns horizontal renderer padding.
+pub fn GutterRendererGetXPad(renderer: string) -> int {
+    return gtk_source_gutter_renderer_get_xpad(renderer)
+}
+
+// GutterRendererSetYPad sets vertical renderer padding in pixels.
+pub fn GutterRendererSetYPad(renderer: string, padding: int) {
+    gtk_source_gutter_renderer_set_ypad(renderer, padding)
+}
+
+// GutterRendererGetYPad returns vertical renderer padding.
+pub fn GutterRendererGetYPad(renderer: string) -> int {
+    return gtk_source_gutter_renderer_get_ypad(renderer)
+}
+
+// GutterRendererTextNew creates a text gutter renderer.
+pub fn GutterRendererTextNew() -> string {
+    return gtk_source_gutter_renderer_text_new()
+}
+
+// GutterRendererTextSetText sets plain text rendered by a text renderer.
+pub fn GutterRendererTextSetText(renderer: string, text: string) {
+    gtk_source_gutter_renderer_text_set_text(renderer, text, -1)
+}
+
+// GutterRendererTextSetMarkup sets Pango markup rendered by a renderer.
+pub fn GutterRendererTextSetMarkup(renderer: string, markup: string) {
+    gtk_source_gutter_renderer_text_set_markup(renderer, markup, -1)
+}
+
+// GutterRendererPixbufNew creates an icon/image gutter renderer.
+pub fn GutterRendererPixbufNew() -> string {
+    return gtk_source_gutter_renderer_pixbuf_new()
+}
+
+// GutterRendererPixbufSetIconName selects a themed icon for the renderer.
+pub fn GutterRendererPixbufSetIconName(renderer: string, iconName: string) {
+    gtk_source_gutter_renderer_pixbuf_set_icon_name(renderer, iconName)
+}
+
+// GutterRendererPixbufGetIconName returns the renderer's themed icon.
+pub fn GutterRendererPixbufGetIconName(renderer: string) -> string {
+    return dup(gtk_source_gutter_renderer_pixbuf_get_icon_name(renderer))
+}
+
+// MarkNew creates an unattached GtkSourceMark. Marks made with
+// BufferCreateMarkAtOffset are normally more useful because the buffer
+// owns and positions them.
+pub fn MarkNew(name: string, category: string) -> string {
+    return gtk_source_mark_new(nullable(name), nullable(category))
+}
+
+// MarkCategory returns a source mark's category.
+pub fn MarkCategory(mark: string) -> string {
+    return dup(gtk_source_mark_get_category(mark))
+}
+
+// MarkNext returns the next source mark in category, or a NULL handle.
+pub fn MarkNext(mark: string, category: string) -> string {
+    return gtk_source_mark_next(mark, nullable(category))
+}
+
+// MarkPrev returns the previous source mark in category, or a NULL handle.
+pub fn MarkPrev(mark: string, category: string) -> string {
+    return gtk_source_mark_prev(mark, nullable(category))
+}
+
+// MarkAttributesNew creates a mark-attributes object.
+pub fn MarkAttributesNew() -> string {
+    return gtk_source_mark_attributes_new()
+}
+
+// MarkAttributesSetIconName selects the themed icon for a mark category.
+pub fn MarkAttributesSetIconName(attributes: string, iconName: string) {
+    gtk_source_mark_attributes_set_icon_name(attributes, iconName)
+}
+
+// MarkAttributesGetIconName returns the mark category icon name.
+pub fn MarkAttributesGetIconName(attributes: string) -> string {
+    return dup(gtk_source_mark_attributes_get_icon_name(attributes))
+}
+
+// MarkAttributesSetBackground sets the mark icon background color.
+pub fn MarkAttributesSetBackground(attributes: string, color: RGBA) {
+    gtk_source_mark_attributes_set_background(attributes, &color)
+}
+
+// MarkAttributesGetBackground reads the mark icon background color. The
+// second result reports whether a background was set.
+pub fn MarkAttributesGetBackground(attributes: string) -> (RGBA, bool) {
+    var color RGBA
+    ok := gtk_source_mark_attributes_get_background(attributes, &color)
+    return color, ok != 0
+}
+
+// MarkAttributesTooltipText returns the plain-text tooltip for mark.
+pub fn MarkAttributesTooltipText(attributes: string, mark: string) -> string {
+    return copyFree(gtk_source_mark_attributes_get_tooltip_text(attributes, mark))
+}
+
+// MarkAttributesTooltipMarkup returns the Pango markup tooltip for mark.
+pub fn MarkAttributesTooltipMarkup(attributes: string, mark: string) -> string {
+    return copyFree(gtk_source_mark_attributes_get_tooltip_markup(attributes, mark))
+}
+
+// --- minimap ---
+
+// MapNew creates a GtkSourceMap minimap widget. Attach it to an editor
+// with MapSetView and place it beside the editor's scrolled window.
+pub fn MapNew() -> string {
+    return gtk_source_map_new()
+}
+
+// MapSetView attaches the minimap to a source view.
+pub fn MapSetView(minimap: string, view: string) {
+    gtk_source_map_set_view(minimap, view)
+}
+
+// MapGetView returns the minimap's borrowed source view.
+pub fn MapGetView(minimap: string) -> string {
+    return gtk_source_map_get_view(minimap)
+}
+
+// --- completion ---
+
+// CompletionGetView returns the source view owning completion (borrowed).
+pub fn CompletionGetView(completion: string) -> string {
+    return gtk_source_completion_get_view(completion)
+}
+
+// CompletionGetBuffer returns the buffer owning completion (borrowed).
+pub fn CompletionGetBuffer(completion: string) -> string {
+    return gtk_source_completion_get_buffer(completion)
+}
+
+// CompletionShow displays the completion popover.
+pub fn CompletionShow(completion: string) {
+    gtk_source_completion_show(completion)
+}
+
+// CompletionHide hides the completion popover.
+pub fn CompletionHide(completion: string) {
+    gtk_source_completion_hide(completion)
+}
+
+// CompletionAddProvider adds a completion provider such as
+// CompletionWordsNew or CompletionSnippetsNew. Completion retains the
+// provider while registered.
+pub fn CompletionAddProvider(completion: string, provider: string) {
+    gtk_source_completion_add_provider(completion, provider)
+}
+
+// CompletionRemoveProvider removes a previously added provider.
+pub fn CompletionRemoveProvider(completion: string, provider: string) {
+    gtk_source_completion_remove_provider(completion, provider)
+}
+
+// CompletionBlockInteractive suppresses typing-triggered completion.
+pub fn CompletionBlockInteractive(completion: string) {
+    gtk_source_completion_block_interactive(completion)
+}
+
+// CompletionUnblockInteractive re-enables typing-triggered completion.
+pub fn CompletionUnblockInteractive(completion: string) {
+    gtk_source_completion_unblock_interactive(completion)
+}
+
+// CompletionSetPageSize sets the maximum number of proposals per page.
+pub fn CompletionSetPageSize(completion: string, size: int) {
+    gtk_source_completion_set_page_size(completion, size)
+}
+
+// CompletionGetPageSize returns the completion page size.
+pub fn CompletionGetPageSize(completion: string) -> int {
+    return gtk_source_completion_get_page_size(completion)
+}
+
+// CompletionFuzzyMatch reports whether casefoldNeedle fuzzy-matches
+// haystack and returns a prio suitable for custom ranking.
+pub fn CompletionFuzzyMatch(haystack: string, casefoldNeedle: string) -> (bool, int) {
+    var prio int
+    ok := gtk_source_completion_fuzzy_match(haystack, casefoldNeedle, &prio)
+    return ok != 0, prio
+}
+
+// CompletionWordsNew creates a provider that completes words from one or
+// more registered buffers. Empty title uses the default provider title.
+pub fn CompletionWordsNew(title: string) -> string {
+    return gtk_source_completion_words_new(nullable(title))
+}
+
+// CompletionWordsRegister makes a words provider scan buffer.
+pub fn CompletionWordsRegister(words: string, buffer: string) {
+    gtk_source_completion_words_register(words, buffer)
+}
+
+// CompletionWordsUnregister stops a words provider scanning buffer.
+pub fn CompletionWordsUnregister(words: string, buffer: string) {
+    gtk_source_completion_words_unregister(words, buffer)
+}
+
+// CompletionSnippetsNew creates the built-in snippet completion provider.
+pub fn CompletionSnippetsNew() -> string {
+    return gtk_source_completion_snippets_new()
+}
+
+// --- snippets ---
+
+// SnippetNew creates an empty snippet for trigger and languageID.
+pub fn SnippetNew(trigger: string, languageID: string) -> string {
+    return gtk_source_snippet_new(nullable(trigger), nullable(languageID))
+}
+
+// SnippetNewParsed parses a complete snippet definition. It returns a
+// NULL handle and error string on parse failure; success returns a handle
+// and an empty error string.
+pub fn SnippetNewParsed(text: string) -> (string, string) {
+    var err int64 = int64(0)
+    snippet := gtk_source_snippet_new_parsed(text, &err)
+    return snippet, finishError(err)
+}
+
+// SnippetCopy deep-copies a snippet.
+pub fn SnippetCopy(snippet: string) -> string {
+    return gtk_source_snippet_copy(snippet)
+}
+
+// SnippetSetName sets the snippet display name.
+pub fn SnippetSetName(snippet: string, name: string) {
+    gtk_source_snippet_set_name(snippet, name)
+}
+
+// SnippetGetName returns the snippet display name.
+pub fn SnippetGetName(snippet: string) -> string {
+    return dup(gtk_source_snippet_get_name(snippet))
+}
+
+// SnippetSetTrigger sets the typed trigger text.
+pub fn SnippetSetTrigger(snippet: string, trigger: string) {
+    gtk_source_snippet_set_trigger(snippet, trigger)
+}
+
+// SnippetGetTrigger returns the typed trigger text.
+pub fn SnippetGetTrigger(snippet: string) -> string {
+    return dup(gtk_source_snippet_get_trigger(snippet))
+}
+
+// SnippetSetLanguageID sets the language the snippet applies to.
+pub fn SnippetSetLanguageID(snippet: string, languageID: string) {
+    gtk_source_snippet_set_language_id(snippet, languageID)
+}
+
+// SnippetGetLanguageID returns the snippet language id.
+pub fn SnippetGetLanguageID(snippet: string) -> string {
+    return dup(gtk_source_snippet_get_language_id(snippet))
+}
+
+// SnippetSetDescription sets descriptive text shown in completion.
+pub fn SnippetSetDescription(snippet: string, description: string) {
+    gtk_source_snippet_set_description(snippet, description)
+}
+
+// SnippetGetDescription returns the snippet description.
+pub fn SnippetGetDescription(snippet: string) -> string {
+    return dup(gtk_source_snippet_get_description(snippet))
+}
+
+// SnippetAddChunk appends a chunk to the snippet expansion. The snippet
+// references the chunk; release the caller's constructor reference with
+// gnome.Unref after adding it if no further access is needed.
+pub fn SnippetAddChunk(snippet: string, chunk: string) {
+    gtk_source_snippet_add_chunk(snippet, chunk)
+}
+
+// SnippetChunkCount returns the number of chunks in a snippet.
+pub fn SnippetChunkCount(snippet: string) -> int {
+    return gtk_source_snippet_get_n_chunks(snippet)
+}
+
+// SnippetFocusPosition returns the snippet-level focus position.
+pub fn SnippetFocusPosition(snippet: string) -> int {
+    return gtk_source_snippet_get_focus_position(snippet)
+}
+
+// SnippetNthChunk returns a borrowed chunk by zero-based index.
+pub fn SnippetNthChunk(snippet: string, index: int) -> string {
+    return gtk_source_snippet_get_nth_chunk(snippet, index)
+}
+
+// SnippetChunkNew creates an empty snippet chunk.
+pub fn SnippetChunkNew() -> string {
+    return gtk_source_snippet_chunk_new()
+}
+
+// SnippetChunkCopy deep-copies a snippet chunk.
+pub fn SnippetChunkCopy(chunk: string) -> string {
+    return gtk_source_snippet_chunk_copy(chunk)
+}
+
+// SnippetChunkSetSpec sets the chunk's snippet-spec expression.
+pub fn SnippetChunkSetSpec(chunk: string, spec: string) {
+    gtk_source_snippet_chunk_set_spec(chunk, spec)
+}
+
+// SnippetChunkGetSpec returns the chunk's snippet-spec expression.
+pub fn SnippetChunkGetSpec(chunk: string) -> string {
+    return dup(gtk_source_snippet_chunk_get_spec(chunk))
+}
+
+// SnippetChunkSetFocusPosition sets the tab-stop/focus position.
+pub fn SnippetChunkSetFocusPosition(chunk: string, position: int) {
+    gtk_source_snippet_chunk_set_focus_position(chunk, position)
+}
+
+// SnippetChunkGetFocusPosition returns the tab-stop/focus position.
+pub fn SnippetChunkGetFocusPosition(chunk: string) -> int {
+    return gtk_source_snippet_chunk_get_focus_position(chunk)
+}
+
+// SnippetChunkSetText sets literal text emitted by the chunk.
+pub fn SnippetChunkSetText(chunk: string, text: string) {
+    gtk_source_snippet_chunk_set_text(chunk, text)
+}
+
+// SnippetChunkGetText returns literal chunk text.
+pub fn SnippetChunkGetText(chunk: string) -> string {
+    return dup(gtk_source_snippet_chunk_get_text(chunk))
+}
+
+// SnippetChunkSetTextSet marks whether literal text should be emitted.
+pub fn SnippetChunkSetTextSet(chunk: string, enabled: bool) {
+    gtk_source_snippet_chunk_set_text_set(chunk, b2i(enabled))
+}
+
+// SnippetChunkGetTextSet reports whether literal text is emitted.
+pub fn SnippetChunkGetTextSet(chunk: string) -> bool {
+    return gtk_source_snippet_chunk_get_text_set(chunk) != 0
+}
+
+// SnippetChunkSetTooltipText sets explanatory chunk tooltip text.
+pub fn SnippetChunkSetTooltipText(chunk: string, text: string) {
+    gtk_source_snippet_chunk_set_tooltip_text(chunk, text)
+}
+
+// SnippetChunkGetTooltipText returns explanatory chunk tooltip text.
+pub fn SnippetChunkGetTooltipText(chunk: string) -> string {
+    return dup(gtk_source_snippet_chunk_get_tooltip_text(chunk))
+}
+
+// SnippetManagerDefault returns the shared snippet manager singleton.
+pub fn SnippetManagerDefault() -> string {
+    return gtk_source_snippet_manager_get_default()
+}
+
+// SnippetManagerSearchPath returns snippet definition directories.
+pub fn SnippetManagerSearchPath(manager: string) -> []string {
+    return strvCopy(gtk_source_snippet_manager_get_search_path(manager))
+}
+
+// SnippetManagerSetSearchPath replaces snippet definition directories.
+pub fn SnippetManagerSetSearchPath(manager: string, dirs: []string) {
+    arr := strArray(dirs)
+    gtk_source_snippet_manager_set_search_path(manager, arr)
+    libc.free(arr)
+}
+
+// SnippetManagerGetSnippet resolves group/language/trigger to a caller-
+// owned snippet, returning a NULL handle when no match exists. Empty groupName or
+// languageID is treated as NULL (wildcard). Use gnome.Unref when finished.
+pub fn SnippetManagerGetSnippet(manager: string, groupName: string, languageID: string, trigger: string) -> string {
+    return gtk_source_snippet_manager_get_snippet(manager, nullable(groupName), nullable(languageID), trigger)
+}
+
+// SnippetManagerListGroups returns snippet definition groups.
+pub fn SnippetManagerListGroups(manager: string) -> []string {
+    return strvCopyFreeContainer(gtk_source_snippet_manager_list_groups(manager))
+}
+
+// --- encodings ---
+
+// EncodingUTF8 returns the shared UTF-8 encoding object.
+pub fn EncodingUTF8() -> string {
+    return gtk_source_encoding_get_utf8()
+}
+
+// EncodingCurrent returns the locale's current encoding object.
+pub fn EncodingCurrent() -> string {
+    return gtk_source_encoding_get_current()
+}
+
+// EncodingAll returns all shared encoding objects known to GtkSourceView.
+// The slice is owned by the caller; the encoding objects are borrowed.
+pub fn EncodingAll() -> []string {
+    return objectSListCopyFree(gtk_source_encoding_get_all())
+}
+
+// EncodingDefaultCandidates returns the locale-dependent fallback encoding
+// chain used by file loaders. Objects in the slice are borrowed.
+pub fn EncodingDefaultCandidates() -> []string {
+    return objectSListCopyFree(gtk_source_encoding_get_default_candidates())
+}
+
+// EncodingFromCharset looks up an encoding by charset name, returning a
+// NULL handle when unknown.
+pub fn EncodingFromCharset(charset: string) -> string {
+    return gtk_source_encoding_get_from_charset(charset)
+}
+
+// EncodingCharset returns the encoding's charset name.
+pub fn EncodingCharset(encoding: string) -> string {
+    return dup(gtk_source_encoding_get_charset(encoding))
+}
+
+// EncodingName returns the encoding display name.
+pub fn EncodingName(encoding: string) -> string {
+    return dup(gtk_source_encoding_get_name(encoding))
+}
+
+// EncodingString returns a human-readable encoding description.
+pub fn EncodingString(encoding: string) -> string {
+    return copyFree(gtk_source_encoding_to_string(encoding))
+}
+
+// --- files, loading, and saving ---
+
+// FileNew creates a GtkSourceFile location/state object.
+pub fn FileNew() -> string {
+    return gtk_source_file_new()
+}
+
+// FileNewForPath creates a GtkSourceFile and assigns a local path.
+pub fn FileNewForPath(path: string) -> string {
+    file := gtk_source_file_new()
+    FileSetLocationPath(file, path)
+    return file
+}
+
+// FileSetLocationPath assigns a local filesystem path to file.
+pub fn FileSetLocationPath(file: string, path: string) {
+    location := g_file_new_for_path(path)
+    gtk_source_file_set_location(file, location)
+    g_object_unref(location)
+}
+
+// FileSetLocationURI assigns a URI location to file.
+pub fn FileSetLocationURI(file: string, uri: string) {
+    location := g_file_new_for_uri(uri)
+    gtk_source_file_set_location(file, location)
+    g_object_unref(location)
+}
+
+// FileLocationPath returns the local filesystem path, or "" for nonlocal
+// or unset locations.
+pub fn FileLocationPath(file: string) -> string {
+    location := gtk_source_file_get_location(file)
+    if int64(location) == 0 {
+        return ""
+    }
+    return copyFree(g_file_get_path(location))
+}
+
+// FileLocationURI returns the location URI, or "" when unset.
+pub fn FileLocationURI(file: string) -> string {
+    location := gtk_source_file_get_location(file)
+    if int64(location) == 0 {
+        return ""
+    }
+    return copyFree(g_file_get_uri(location))
+}
+
+// FileEncoding returns the file's encoding object, or a NULL handle when unknown.
+pub fn FileEncoding(file: string) -> string {
+    return gtk_source_file_get_encoding(file)
+}
+
+// FileNewlineType returns the detected/configured Newline* value.
+pub fn FileNewlineType(file: string) -> int {
+    return gtk_source_file_get_newline_type(file)
+}
+
+// FileCompressionType returns the detected Compression* value.
+pub fn FileCompressionType(file: string) -> int {
+    return gtk_source_file_get_compression_type(file)
+}
+
+// FileCheckOnDisk refreshes external-modification and deletion state.
+pub fn FileCheckOnDisk(file: string) {
+    gtk_source_file_check_file_on_disk(file)
+}
+
+// FileIsLocal reports whether the file location is local.
+pub fn FileIsLocal(file: string) -> bool {
+    return gtk_source_file_is_local(file) != 0
+}
+
+// FileExternallyModified reports whether the file changed on disk.
+pub fn FileExternallyModified(file: string) -> bool {
+    return gtk_source_file_is_externally_modified(file) != 0
+}
+
+// FileDeleted reports whether the file disappeared from disk.
+pub fn FileDeleted(file: string) -> bool {
+    return gtk_source_file_is_deleted(file) != 0
+}
+
+// FileReadonly reports whether the file is read-only.
+pub fn FileReadonly(file: string) -> bool {
+    return gtk_source_file_is_readonly(file) != 0
+}
+
+// FileLoaderNew creates a one-shot asynchronous loader for file into
+// buffer. Keep the returned handle alive until load completion.
+pub fn FileLoaderNew(buffer: string, file: string) -> string {
+    return gtk_source_file_loader_new(buffer, file)
+}
+
+// FileLoaderGetBuffer returns the loader's borrowed buffer.
+pub fn FileLoaderGetBuffer(loader: string) -> string {
+    return gtk_source_file_loader_get_buffer(loader)
+}
+
+// FileLoaderGetFile returns the loader's borrowed file object.
+pub fn FileLoaderGetFile(loader: string) -> string {
+    return gtk_source_file_loader_get_file(loader)
+}
+
+// FileLoaderLocationPath returns the loader's local path, or "".
+pub fn FileLoaderLocationPath(loader: string) -> string {
+    location := gtk_source_file_loader_get_location(loader)
+    if int64(location) == 0 {
+        return ""
+    }
+    return copyFree(g_file_get_path(location))
+}
+
+// FileLoaderEncoding returns the detected encoding object.
+pub fn FileLoaderEncoding(loader: string) -> string {
+    return gtk_source_file_loader_get_encoding(loader)
+}
+
+// FileLoaderNewlineType returns the detected Newline* value.
+pub fn FileLoaderNewlineType(loader: string) -> int {
+    return gtk_source_file_loader_get_newline_type(loader)
+}
+
+// FileLoaderCompressionType returns the detected Compression* value.
+pub fn FileLoaderCompressionType(loader: string) -> int {
+    return gtk_source_file_loader_get_compression_type(loader)
+}
+
+// FileLoaderSetCandidateEncodings sets the ordered fallback encodings
+// tried while loading. The loader copies the list; the encoding objects
+// themselves are borrowed singletons. This must be called before loading.
+pub fn FileLoaderSetCandidateEncodings(loader: string, encodings: []string) {
+    list := objectSList(encodings)
+    gtk_source_file_loader_set_candidate_encodings(loader, list)
+    if int64(list) != 0 {
+        g_slist_free(list)
+    }
+}
+
+// CancellableNew creates a GCancellable for asynchronous file load/save
+// operations. It is an owned GObject; release it with gnome.Unref when done.
+pub fn CancellableNew() -> string {
+    return g_cancellable_new()
+}
+
+// CancellableCancel requests cancellation. In-flight loader/saver finish
+// callbacks then normally report a cancellation error string.
+pub fn CancellableCancel(cancellable: string) {
+    g_cancellable_cancel(cancellable)
+}
+
+// CancellableIsCancelled reports whether cancellation was requested.
+pub fn CancellableIsCancelled(cancellable: string) -> bool {
+    return g_cancellable_is_cancelled(cancellable) != 0
+}
+
+// CancellableReset clears a cancellation request so the object can be
+// reused for a later operation.
+pub fn CancellableReset(cancellable: string) {
+    g_cancellable_reset(cancellable)
+}
+
+// FileLoaderLoadAsync starts loading. cb has shape
+// fn(result: string, loader: string). Progress callbacks are not exposed
+// because Skink's non-capturing callback ABI cannot currently receive both
+// progress integer arguments and the user-data pointer through one closure.
+pub fn FileLoaderLoadAsync(loader: string, prio: int, cb: fn(string, string)) {
+    FileLoaderLoadAsyncCancellable(loader, prio, nullp(), cb)
+}
+
+// FileLoaderLoadAsyncCancellable starts loading with a GCancellable
+// created by CancellableNew. Pass NullHandle() for no cancellation.
+pub fn FileLoaderLoadAsyncCancellable(loader: string, prio: int, cancellable: string, cb: fn(string, string)) {
+    gtk_source_file_loader_load_async(loader, prio, cancellable, nullp(), nullp(), nullp(), cbPtrAsync(cb), loader)
+}
+
+// FileLoaderLoadFinishError completes a load inside its callback. It
+// returns "" on success or the GLib error message on failure.
+pub fn FileLoaderLoadFinishError(loader: string, result: string) -> string {
+    var err int64 = int64(0)
+    ok := gtk_source_file_loader_load_finish(loader, result, &err)
+    if ok != 0 {
+        return ""
+    }
+    return finishError(err)
+}
+
+// FileSaverNew creates a one-shot asynchronous saver writing buffer back
+// to file's location. Keep the returned handle alive until completion.
+pub fn FileSaverNew(buffer: string, file: string) -> string {
+    return gtk_source_file_saver_new(buffer, file)
+}
+
+// FileSaverNewForPath creates a saver writing to targetPath instead of
+// file's original location (Save As).
+pub fn FileSaverNewForPath(buffer: string, file: string, targetPath: string) -> string {
+    target := g_file_new_for_path(targetPath)
+    saver := gtk_source_file_saver_new_with_target(buffer, file, target)
+    g_object_unref(target)
+    return saver
+}
+
+// FileSaverGetBuffer returns the saver's borrowed buffer.
+pub fn FileSaverGetBuffer(saver: string) -> string {
+    return gtk_source_file_saver_get_buffer(saver)
+}
+
+// FileSaverGetFile returns the saver's borrowed file object.
+pub fn FileSaverGetFile(saver: string) -> string {
+    return gtk_source_file_saver_get_file(saver)
+}
+
+// FileSaverLocationPath returns the saver target local path, or "".
+pub fn FileSaverLocationPath(saver: string) -> string {
+    location := gtk_source_file_saver_get_location(saver)
+    if int64(location) == 0 {
+        return ""
+    }
+    return copyFree(g_file_get_path(location))
+}
+
+// FileSaverSetEncoding sets the output encoding. Use EncodingUTF8 or
+// EncodingFromCharset to obtain encoding handles.
+pub fn FileSaverSetEncoding(saver: string, encoding: string) {
+    gtk_source_file_saver_set_encoding(saver, encoding)
+}
+
+// FileSaverGetEncoding returns the configured output encoding.
+pub fn FileSaverGetEncoding(saver: string) -> string {
+    return gtk_source_file_saver_get_encoding(saver)
+}
+
+// FileSaverSetNewlineType sets output newline representation.
+pub fn FileSaverSetNewlineType(saver: string, newlineType: int) {
+    gtk_source_file_saver_set_newline_type(saver, newlineType)
+}
+
+// FileSaverGetNewlineType returns output newline representation.
+pub fn FileSaverGetNewlineType(saver: string) -> int {
+    return gtk_source_file_saver_get_newline_type(saver)
+}
+
+// FileSaverSetCompressionType sets output compression.
+pub fn FileSaverSetCompressionType(saver: string, compressionType: int) {
+    gtk_source_file_saver_set_compression_type(saver, compressionType)
+}
+
+// FileSaverGetCompressionType returns output compression.
+pub fn FileSaverGetCompressionType(saver: string) -> int {
+    return gtk_source_file_saver_get_compression_type(saver)
+}
+
+// FileSaverSetFlags configures atomicity/backup/error behavior using
+// FileSaver* flag constants.
+pub fn FileSaverSetFlags(saver: string, flags: int) {
+    gtk_source_file_saver_set_flags(saver, flags)
+}
+
+// FileSaverGetFlags returns the configured FileSaver* flags.
+pub fn FileSaverGetFlags(saver: string) -> int {
+    return gtk_source_file_saver_get_flags(saver)
+}
+
+// FileSaverSaveAsync starts saving. cb has shape
+// fn(result: string, saver: string).
+pub fn FileSaverSaveAsync(saver: string, prio: int, cb: fn(string, string)) {
+    FileSaverSaveAsyncCancellable(saver, prio, nullp(), cb)
+}
+
+// FileSaverSaveAsyncCancellable starts saving with a GCancellable created
+// by CancellableNew. Pass NullHandle() for no cancellation.
+pub fn FileSaverSaveAsyncCancellable(saver: string, prio: int, cancellable: string, cb: fn(string, string)) {
+    gtk_source_file_saver_save_async(saver, prio, cancellable, nullp(), nullp(), nullp(), cbPtrAsync(cb), saver)
+}
+
+// FileSaverSaveFinishError completes a save inside its callback. It
+// returns "" on success or the GLib error message on failure.
+pub fn FileSaverSaveFinishError(saver: string, result: string) -> string {
+    var err int64 = int64(0)
+    ok := gtk_source_file_saver_save_finish(saver, result, &err)
+    if ok != 0 {
+        return ""
+    }
+    return finishError(err)
+}

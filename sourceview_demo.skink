@@ -1,0 +1,155 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    skink-gnome/sourceview_demo.skink
+// Purpose: Demonstrates the GtkSourceView 5 bindings in a small IDE-like
+//          editor: Python syntax highlighting, line numbers, current-line
+//          highlighting, smart indentation, whitespace visualization,
+//          diagnostic source marks, word/snippet completion, highlighted
+//          search matches, and a minimap inside a libadwaita window.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+module main
+
+import "gnome"
+import "adwaita"
+import "sourceview"
+
+// gSearch keeps the search context alive for the lifetime of the demo;
+// dropping it would remove search-match highlighting from the buffer.
+var gSearch: string = ""
+
+// onActivate builds the editor window when the application starts.
+fn onActivate(app: string) {
+    sourceview.Init()
+
+    win := adwaita.ApplicationWindowNew(app)
+    gnome.WindowSetTitle(win, "Skink Source Editor Demo")
+    gnome.WindowSetDefaultSize(win, 920, 620)
+
+    shell := adwaita.ToolbarViewNew()
+    header := gnome.HeaderBarNew()
+    title := adwaita.WindowTitleNew("Source Editor", "GtkSourceView 5 in pure Skink")
+    gnome.HeaderBarSetTitleWidget(header, title)
+    adwaita.ToolbarViewAddTopBar(shell, header)
+
+    // A Python buffer demonstrates language-driven highlighting. In a real
+    // IDE, use LanguageManagerGuessLanguage or BufferSetLanguageID when the
+    // user opens a file.
+    buf := sourceview.BufferNewForLanguageID("python")
+    sourceview.BufferSetStyleSchemeID(buf, "Adwaita-dark")
+    gnome.TextBufferSetText(buf, "# Edit this buffer — completion and highlighting are live\n\ndef greet(name):\n    message = 'Hello, ' + name\n    print(message)\n\nfor name in ['GNOME', 'Skink']:\n    greet(name)\n")
+
+    editor := sourceview.ViewNewWithBuffer(buf)
+    gnome.TextViewSetMonospace(editor, true)
+    sourceview.ViewSetShowLineNumbers(editor, true)
+    sourceview.ViewSetShowLineMarks(editor, true)
+    sourceview.ViewSetHighlightCurrentLine(editor, true)
+    sourceview.ViewSetShowRightMargin(editor, true)
+    sourceview.ViewSetRightMarginPosition(editor, 88)
+    sourceview.ViewSetAutoIndent(editor, true)
+    sourceview.ViewSetIndentOnTab(editor, true)
+    sourceview.ViewSetInsertSpacesInsteadOfTabs(editor, true)
+    sourceview.ViewSetTabWidth(editor, 4)
+    sourceview.ViewSetIndentWidth(editor, 4)
+    sourceview.ViewSetSmartBackspace(editor, true)
+    sourceview.ViewSetSmartHomeEnd(editor, sourceview.SmartHomeEndAlways)
+    sourceview.ViewSetEnableSnippets(editor, true)
+
+    // Visualize spaces, tabs, non-breaking spaces, and newlines.
+    drawer := sourceview.ViewSpaceDrawer(editor)
+    sourceview.SpaceDrawerSetTypesForLocations(drawer, sourceview.SpaceLocationAll, sourceview.SpaceTypeAll)
+    sourceview.SpaceDrawerSetEnableMatrix(drawer, true)
+
+    // Add a diagnostic-style gutter mark on the print statement.
+    attrs := sourceview.MarkAttributesNew()
+    sourceview.MarkAttributesSetIconName(attrs, "dialog-information-symbolic")
+    color, colorOK := sourceview.RGBAParse("#3584e4")
+    if colorOK {
+        sourceview.MarkAttributesSetBackground(attrs, color)
+    }
+    sourceview.ViewSetMarkAttributes(editor, "diagnostics", attrs, 1)
+    markOffset := sourceview.BufferOffsetAtLine(buf, 4, 4)
+    sourceview.BufferCreateMarkAtOffset(buf, "demo-note", "diagnostics", markOffset)
+    gnome.Unref(attrs)
+
+    // Word completion scans this buffer; snippet completion uses the shared
+    // GtkSourceView snippet manager. Ctrl+Space or typing opens completion.
+    completion := sourceview.ViewCompletion(editor)
+    words := sourceview.CompletionWordsNew("Buffer words")
+    sourceview.CompletionWordsRegister(words, buf)
+    sourceview.CompletionAddProvider(completion, words)
+    snippets := sourceview.CompletionSnippetsNew()
+    sourceview.CompletionAddProvider(completion, snippets)
+    gnome.Unref(words)
+    gnome.Unref(snippets)
+
+    // Highlight every occurrence of "name". Keeping the context in a global
+    // keeps the asynchronous occurrence scanner and highlighting alive.
+    settings := sourceview.SearchSettingsNew()
+    sourceview.SearchSettingsSetText(settings, "name")
+    sourceview.SearchSettingsSetCaseSensitive(settings, true)
+    gSearch = sourceview.SearchContextNew(buf, settings)
+    sourceview.SearchContextSetHighlight(gSearch, true)
+    gnome.Unref(settings)
+
+    // The editor scrolls; the minimap shares the same buffer and view.
+    scroll := gnome.ScrolledWindowNew()
+    gnome.ScrolledWindowSetChild(scroll, editor)
+    gnome.WidgetSetHexpand(scroll, true)
+    gnome.WidgetSetVexpand(scroll, true)
+
+    minimap := sourceview.MapNew()
+    sourceview.MapSetView(minimap, editor)
+    gnome.WidgetSetSizeRequest(minimap, 120, -1)
+
+    row := gnome.BoxNew(gnome.OrientHorizontal, 0)
+    gnome.BoxAppend(row, scroll)
+    gnome.BoxAppend(row, minimap)
+    adwaita.ToolbarViewSetContent(shell, row)
+
+    // The editor view, completion provider, and live search context each
+    // hold the references they need; release the constructor reference.
+    gnome.Unref(buf)
+
+    adwaita.WindowSetContent(win, shell)
+    gnome.WindowPresent(win)
+}
+
+// onQuit exits through the app.quit action and Ctrl+Q accelerator.
+fn onQuit(param: string, act: string) {
+    gnome.ApplicationQuit(gnome.ApplicationGetDefault())
+}
+
+// onStartup registers application actions and keyboard shortcuts.
+fn onStartup(app: string) {
+    quit := gnome.SimpleActionNew("quit")
+    gnome.SignalArg(quit, "activate", onQuit)
+    gnome.ActionAdd(app, quit)
+    gnome.Unref(quit)
+    gnome.ApplicationSetAccels(app, "app.quit", []string{"<Control>q"})
+}
+
+// main creates the application and runs the GTK main loop.
+fn main() -> int {
+    app := adwaita.ApplicationNew("com.example.SkinkSourceEditorDemo")
+    gnome.Signal(app, "activate", onActivate)
+    gnome.Signal(app, "startup", onStartup)
+    return gnome.ApplicationRun(app)
+}

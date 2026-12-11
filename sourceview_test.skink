@@ -1,0 +1,732 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: Skink — A self-hosted, statically-typed programming language
+//          targeting LLVM IR, designed for systems programming with
+//          modern ergonomics and a Go-inspired syntax.
+//
+// File:    skink-gnome/sourceview_test.skink
+// Purpose: Test suite for the sourceview module. Exercises version
+//          reporting, language and style-scheme discovery, source-buffer
+//          highlighting/context classes, undo, source marks, text transforms,
+//          synchronous/asynchronous search and replace, snippets,
+//          completion providers, encodings, file object construction,
+//          asynchronous file loading/saving, whitespace drawing, gutters,
+//          minimap attachment, and the GtkSourceView property surface.
+//          Widget/provider tests are skipped on headless systems.
+// Author:  Mark Oxley
+// Created: 2026
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+module sourceview_test
+
+import "gnome"
+import "sourceview"
+import "std/fs"
+import "std/str"
+import "std/strconv"
+import "std/testing"
+
+extern fn getpid() -> int
+
+var asyncApp = ""
+var asyncBuffer = ""
+var asyncFile = ""
+var asyncOperation = ""
+var asyncErr = "not-run"
+var asyncText = ""
+var asyncFound = false
+var asyncStart = -1
+var asyncEnd = -1
+var asyncWrapped = false
+var asyncFinished = false
+var asyncLoadPath = ""
+var asyncSavePath = ""
+
+// finishAsyncTest releases the one application hold exactly once and
+// leaves the main loop. Both operation callbacks and the timeout watchdog
+// use it, so a late callback cannot double-release the application.
+fn finishAsyncTest() {
+    if asyncFinished {
+        return
+    }
+    asyncFinished = true
+    gnome.ApplicationRelease(asyncApp)
+    gnome.ApplicationQuit(asyncApp)
+}
+
+// onAsyncTimeout is a watchdog for asynchronous integration tests. The
+// harness timeout would otherwise kill the whole process without useful
+// per-test assertions if a GIO callback is never delivered.
+fn onAsyncTimeout() -> int {
+    if !asyncFinished {
+        asyncErr = "timeout waiting for asynchronous callback"
+        finishAsyncTest()
+    }
+    return 0
+}
+
+// resetAsyncHandles clears object globals before each asynchronous test
+// so a failed activation cannot leave a stale, already-freed handle to
+// be unreffed by a later test.
+fn resetAsyncHandles() {
+    asyncApp = sourceview.NullHandle()
+    asyncBuffer = sourceview.NullHandle()
+    asyncFile = sourceview.NullHandle()
+    asyncOperation = sourceview.NullHandle()
+    asyncFinished = false
+}
+
+// asyncTestAppID makes each GApplication ID process-unique so concurrent
+// test runs cannot forward activation to another user's primary instance.
+fn asyncTestAppID(base: string) -> string {
+    return base + strconv.Itoa(getpid())
+}
+
+// unrefAsync releases a global object only when activation actually
+// populated it, protecting cleanup from stale or null handles.
+fn unrefAsync(handle: string) {
+    if int64(handle) != 0 {
+        gnome.Unref(handle)
+    }
+}
+
+// onSearchActivate starts an asynchronous forward-search integration test.
+fn onSearchActivate(app: string) {
+    asyncBuffer = sourceview.BufferNew()
+    gnome.TextBufferSetText(asyncBuffer, "zero alpha beta alpha")
+    settings := sourceview.SearchSettingsNew()
+    sourceview.SearchSettingsSetText(settings, "alpha")
+    asyncOperation = sourceview.SearchContextNew(asyncBuffer, settings)
+    gnome.Unref(settings)
+    sourceview.SearchForwardAsync(asyncOperation, 8, onSearchDone)
+}
+
+// onSearchDone finishes asynchronous forward search and quits the app.
+fn onSearchDone(result: string, search: string) {
+    searchResult, err := sourceview.SearchForwardFinish(search, result)
+    asyncErr = err
+    asyncFound = searchResult.Found
+    asyncStart = searchResult.Start
+    asyncEnd = searchResult.End
+    asyncWrapped = searchResult.Wrapped
+    finishAsyncTest()
+}
+
+// onFileLoaderActivate starts the asynchronous loader integration test.
+// State lives in globals because GTK callbacks must be non-capturing
+// top-level Skink functions.
+fn onFileLoaderActivate(app: string) {
+    asyncBuffer = sourceview.BufferNew()
+    asyncFile = sourceview.FileNewForPath(asyncLoadPath)
+    asyncOperation = sourceview.FileLoaderNew(asyncBuffer, asyncFile)
+    sourceview.FileLoaderLoadAsync(asyncOperation, 0, onFileLoaderDone)
+}
+
+// onFileLoaderDone receives the GAsyncResult and loader object, finishes
+// the operation, and quits the test application.
+fn onFileLoaderDone(result: string, loader: string) {
+    asyncErr = sourceview.FileLoaderLoadFinishError(loader, result)
+    asyncText = gnome.TextBufferGetText(asyncBuffer)
+    finishAsyncTest()
+}
+
+// onFileSaverActivate starts the asynchronous saver integration test.
+fn onFileSaverActivate(app: string) {
+    asyncBuffer = sourceview.BufferNew()
+    sourceview.BufferSetImplicitTrailingNewline(asyncBuffer, false)
+    gnome.TextBufferSetText(asyncBuffer, "saved by GtkSourceView\n")
+    asyncFile = sourceview.FileNewForPath(asyncSavePath)
+    asyncOperation = sourceview.FileSaverNew(asyncBuffer, asyncFile)
+    sourceview.FileSaverSaveAsync(asyncOperation, 0, onFileSaverDone)
+}
+
+// onFileSaverDone finishes the asynchronous save and quits the test app.
+fn onFileSaverDone(result: string, saver: string) {
+    asyncErr = sourceview.FileSaverSaveFinishError(saver, result)
+    finishAsyncTest()
+}
+
+// TestVersion verifies the linked GtkSourceView runtime is version 5.x
+// and that runtime feature checks agree with the reported version.
+pub fn TestVersion() {
+    sourceview.Init()
+    testing.AssertEqualInt(5, sourceview.MajorVersion(), "GtkSourceView major version is 5")
+    testing.AssertTrue(sourceview.MinorVersion() >= 12, "module link surface requires minor version 12")
+    testing.AssertTrue(sourceview.MicroVersion() >= 0, "micro version non-negative")
+    testing.AssertContains(sourceview.Version(), ".", "version string is dotted")
+    testing.AssertTrue(sourceview.CheckVersion(5, 12, 0), "runtime is at least 5.12")
+    testing.AssertFalse(sourceview.CheckVersion(99, 0, 0), "implausibly new runtime rejected")
+    testing.AssertTrue(int64(sourceview.NullHandle()) == 0, "null object handle is numeric zero")
+}
+
+// TestLanguages verifies language-manager discovery, metadata access,
+// filename guessing, and language search-path round-trips.
+pub fn TestLanguages() {
+    lm := sourceview.LanguageManagerDefault()
+    testing.AssertTrue(int64(lm) != 0, "default language manager exists")
+
+    ids := sourceview.LanguageManagerLanguageIds(lm)
+    testing.AssertTrue(len(ids) > 10, "language manager discovers bundled languages")
+
+    lang := sourceview.LanguageManagerGetLanguage(lm, "c")
+    testing.AssertTrue(int64(lang) != 0, "C language is available")
+    testing.AssertEqualString("c", sourceview.LanguageId(lang), "language id round-trip")
+    testing.AssertEqualString("C", sourceview.LanguageName(lang), "language display name")
+    testing.AssertFalse(sourceview.LanguageHidden(lang), "C language is visible")
+    testing.AssertTrue(len(sourceview.LanguageMimeTypes(lang)) > 0, "C language has MIME types")
+    testing.AssertTrue(len(sourceview.LanguageGlobs(lang)) > 0, "C language has filename globs")
+
+    guessed := sourceview.LanguageManagerGuessLanguage(lm, "example.c", "")
+    testing.AssertTrue(int64(guessed) != 0, "language guessed from .c filename")
+    testing.AssertEqualString("c", sourceview.LanguageId(guessed), "guessed language is C")
+
+    path := sourceview.LanguageManagerSearchPath(lm)
+    testing.AssertTrue(len(path) > 0, "language search path is populated")
+
+    independent := sourceview.LanguageManagerNew()
+    testing.AssertTrue(int64(independent) != 0, "independent language manager constructs")
+    sourceview.LanguageManagerSetSearchPath(independent, path)
+    testing.AssertEqualInt(len(path), len(sourceview.LanguageManagerSearchPath(independent)), "language search path round-trip")
+    gnome.Unref(independent)
+}
+
+// TestStyleSchemes verifies style-scheme discovery, metadata access, and
+// manager search-path round-trips.
+pub fn TestStyleSchemes() {
+    sm := sourceview.StyleSchemeManagerDefault()
+    testing.AssertTrue(int64(sm) != 0, "default style scheme manager exists")
+
+    ids := sourceview.StyleSchemeManagerSchemeIds(sm)
+    testing.AssertTrue(len(ids) > 0, "style scheme manager discovers schemes")
+
+    scheme := sourceview.StyleSchemeManagerGetScheme(sm, "Adwaita")
+    testing.AssertTrue(int64(scheme) != 0, "Adwaita scheme is available")
+    testing.AssertEqualString("Adwaita", sourceview.StyleSchemeId(scheme), "scheme id round-trip")
+    testing.AssertTrue(str.Len(sourceview.StyleSchemeName(scheme)) > 0, "scheme has a display name")
+
+    path := sourceview.StyleSchemeManagerSearchPath(sm)
+    independent := sourceview.StyleSchemeManagerNew()
+    sourceview.StyleSchemeManagerSetSearchPath(independent, path)
+    testing.AssertEqualInt(len(path), len(sourceview.StyleSchemeManagerSearchPath(independent)), "scheme search path round-trip")
+    gnome.Unref(independent)
+}
+
+// TestBufferHighlighting verifies language/style attachment, highlighting
+// switches, synchronous highlighting, and syntax context-class queries.
+pub fn TestBufferHighlighting() {
+    buf := sourceview.BufferNewForLanguageID("c")
+    testing.AssertTrue(int64(buf) != 0, "source buffer constructs for language id")
+    testing.AssertEqualString("c", sourceview.BufferLanguageID(buf), "buffer language id round-trip")
+
+    sourceview.BufferSetHighlightSyntax(buf, false)
+    testing.AssertFalse(sourceview.BufferGetHighlightSyntax(buf), "syntax highlighting off")
+    sourceview.BufferSetHighlightSyntax(buf, true)
+    testing.AssertTrue(sourceview.BufferGetHighlightSyntax(buf), "syntax highlighting on")
+
+    sourceview.BufferSetHighlightMatchingBrackets(buf, false)
+    testing.AssertFalse(sourceview.BufferGetHighlightMatchingBrackets(buf), "bracket highlighting off")
+    sourceview.BufferSetHighlightMatchingBrackets(buf, true)
+    testing.AssertTrue(sourceview.BufferGetHighlightMatchingBrackets(buf), "bracket highlighting on")
+
+    sourceview.BufferSetImplicitTrailingNewline(buf, false)
+    testing.AssertFalse(sourceview.BufferGetImplicitTrailingNewline(buf), "implicit newline off")
+    sourceview.BufferSetImplicitTrailingNewline(buf, true)
+    testing.AssertTrue(sourceview.BufferGetImplicitTrailingNewline(buf), "implicit newline on")
+
+    sourceview.BufferSetStyleSchemeID(buf, "Adwaita")
+    testing.AssertEqualString("Adwaita", sourceview.BufferStyleSchemeID(buf), "style scheme id round-trip")
+
+    gnome.TextBufferSetText(buf, "// hi\nint x;\n")
+    sourceview.BufferEnsureHighlight(buf, 0, gnome.TextBufferCharCount(buf))
+    testing.AssertTrue(sourceview.BufferHasContextClassAtOffset(buf, 2, "comment"), "comment context class detected")
+    testing.AssertFalse(sourceview.BufferHasContextClassAtOffset(buf, 8, "comment"), "code is not a comment context")
+    classes := sourceview.BufferContextClassesAtOffset(buf, 2)
+    testing.AssertTrue(len(classes) > 0, "context class array returned")
+
+    gnome.Unref(buf)
+}
+
+// TestBufferEditing verifies undo/redo state inherited from GtkTextBuffer
+// and the offset-oriented case/line transformation helpers.
+pub fn TestBufferEditing() {
+    buf := sourceview.BufferNew()
+    gnome.TextBufferAppend(buf, "one")
+    testing.AssertTrue(sourceview.BufferCanUndo(buf), "insert is undoable")
+    sourceview.BufferUndo(buf)
+    testing.AssertEqualString("", gnome.TextBufferGetText(buf), "undo removes inserted text")
+    testing.AssertTrue(sourceview.BufferCanRedo(buf), "undo is redoable")
+    sourceview.BufferRedo(buf)
+    testing.AssertEqualString("one", gnome.TextBufferGetText(buf), "redo restores inserted text")
+
+    sourceview.BufferSetUndoEnabled(buf, false)
+    testing.AssertFalse(sourceview.BufferUndoEnabled(buf), "undo recording disabled")
+    sourceview.BufferSetUndoEnabled(buf, true)
+    testing.AssertTrue(sourceview.BufferUndoEnabled(buf), "undo recording enabled")
+
+    sourceview.BufferSetModified(buf, true)
+    testing.AssertTrue(sourceview.BufferModified(buf), "modified flag set")
+    sourceview.BufferSetModified(buf, false)
+    testing.AssertFalse(sourceview.BufferModified(buf), "modified flag cleared")
+
+    gnome.TextBufferSetText(buf, "foo\nBar\n")
+    sourceview.BufferChangeCase(buf, 0, 3, sourceview.ChangeCaseUpper)
+    testing.AssertEqualString("FOO\nBar\n", gnome.TextBufferGetText(buf), "uppercase transformation")
+    sourceview.BufferChangeCase(buf, 4, 7, sourceview.ChangeCaseLower)
+    testing.AssertEqualString("FOO\nbar\n", gnome.TextBufferGetText(buf), "lowercase transformation")
+    sourceview.BufferJoinLines(buf, 0, gnome.TextBufferCharCount(buf))
+    testing.AssertEqualString("FOO bar\n", gnome.TextBufferGetText(buf), "lines joined")
+
+    gnome.TextBufferSetText(buf, "b\na\n")
+    sourceview.BufferSortLines(buf, 0, gnome.TextBufferCharCount(buf), sourceview.SortNone, 0)
+    testing.AssertEqualString("a\nb\n", gnome.TextBufferGetText(buf), "lines sorted")
+
+    gnome.TextBufferClear(buf)
+    sourceview.BufferInsertAtOffset(buf, 0, "hello world")
+    sourceview.BufferInsertAtOffset(buf, 5, ",")
+    testing.AssertEqualString("hello, world", gnome.TextBufferGetText(buf), "offset insertion")
+    testing.AssertEqualString("hello", sourceview.BufferGetTextRange(buf, 0, 5), "offset range extraction")
+    sourceview.BufferPlaceCursor(buf, 6)
+    testing.AssertEqualInt(6, sourceview.BufferCursorOffset(buf), "cursor offset round-trip")
+    testing.AssertEqualInt(0, sourceview.BufferLineForOffset(buf, 6), "line for offset")
+    testing.AssertEqualInt(6, sourceview.BufferOffsetAtLine(buf, 0, 6), "line offset conversion")
+    sourceview.BufferSelectRange(buf, 0, 5)
+    testing.AssertTrue(sourceview.BufferHasSelection(buf), "selection exists")
+    selStart, selEnd, hasSel := sourceview.BufferSelectionOffsets(buf)
+    testing.AssertTrue(hasSel, "selection offsets available")
+    testing.AssertEqualInt(0, selStart, "selection start")
+    testing.AssertEqualInt(5, selEnd, "selection end")
+    testing.AssertTrue(sourceview.BufferDeleteSelection(buf, false, true), "selection deleted")
+    testing.AssertEqualString(", world", gnome.TextBufferGetText(buf), "selection deletion text")
+
+    gnome.Unref(buf)
+}
+
+// TestSourceMarks verifies buffer-owned source-mark creation, category
+// lookup, forward/backward navigation, and range removal.
+pub fn TestSourceMarks() {
+    buf := sourceview.BufferNew()
+    gnome.TextBufferSetText(buf, "abcdef")
+
+    mark := sourceview.BufferCreateMarkAtOffset(buf, "mark-one", "diagnostics", 2)
+    testing.AssertTrue(int64(mark) != 0, "source mark created")
+    testing.AssertEqualString("diagnostics", sourceview.MarkCategory(mark), "source mark category")
+    mark2 := sourceview.BufferCreateMarkAtOffset(buf, "mark-two", "diagnostics", 4)
+    testing.AssertTrue(int64(mark2) != 0, "second source mark created")
+    testing.AssertTrue(int64(sourceview.MarkNext(mark, "diagnostics")) == int64(mark2), "mark-next traversal")
+    testing.AssertTrue(int64(sourceview.MarkPrev(mark2, "diagnostics")) == int64(mark), "mark-prev traversal")
+    testing.AssertEqualInt(2, sourceview.BufferForwardMarkOffset(buf, 0, "diagnostics"), "forward finds source mark")
+    testing.AssertEqualInt(4, sourceview.BufferBackwardMarkOffset(buf, 5, "diagnostics"), "backward finds nearest source mark")
+    testing.AssertEqualInt(-1, sourceview.BufferForwardMarkOffset(buf, 5, "diagnostics"), "no later source mark")
+    marksAtOffset := sourceview.BufferMarksAtOffset(buf, 2, "diagnostics")
+    testing.AssertEqualInt(1, len(marksAtOffset), "source mark enumerated at offset")
+    testing.AssertTrue(int64(marksAtOffset[0]) == int64(mark), "enumerated mark identity")
+    marksAtLine := sourceview.BufferMarksAtLine(buf, 0, "")
+    testing.AssertEqualInt(2, len(marksAtLine), "source marks enumerated at line")
+
+    sourceview.BufferRemoveMarks(buf, 0, 6, "diagnostics")
+    testing.AssertEqualInt(-1, sourceview.BufferForwardMarkOffset(buf, 0, "diagnostics"), "source mark removed")
+    gnome.Unref(buf)
+}
+
+// TestSearch verifies settings round-trips, synchronous forward/backward
+// searching, occurrence positions, replacement, regex errors, and counts.
+pub fn TestSearch() {
+    buf := sourceview.BufferNew()
+    gnome.TextBufferSetText(buf, "alpha beta alpha")
+
+    settings := sourceview.SearchSettingsNew()
+    sourceview.SearchSettingsSetText(settings, "alpha")
+    testing.AssertEqualString("alpha", sourceview.SearchSettingsGetText(settings), "search text round-trip")
+    sourceview.SearchSettingsSetCaseSensitive(settings, true)
+    testing.AssertTrue(sourceview.SearchSettingsGetCaseSensitive(settings), "case sensitivity round-trip")
+    sourceview.SearchSettingsSetAtWordBoundaries(settings, true)
+    testing.AssertTrue(sourceview.SearchSettingsGetAtWordBoundaries(settings), "word boundaries round-trip")
+    sourceview.SearchSettingsSetWrapAround(settings, true)
+    testing.AssertTrue(sourceview.SearchSettingsGetWrapAround(settings), "wrap-around round-trip")
+    sourceview.SearchSettingsSetRegexEnabled(settings, false)
+    testing.AssertFalse(sourceview.SearchSettingsGetRegexEnabled(settings), "regex setting round-trip")
+
+    search := sourceview.SearchContextNew(buf, settings)
+    testing.AssertTrue(int64(search) != 0, "search context constructs")
+    sourceview.SearchContextSetHighlight(search, false)
+    testing.AssertFalse(sourceview.SearchContextGetHighlight(search), "search highlighting off")
+    sourceview.SearchContextSetHighlight(search, true)
+    testing.AssertTrue(sourceview.SearchContextGetHighlight(search), "search highlighting on")
+
+    first := sourceview.SearchForward(search, 0)
+    testing.AssertTrue(first.Found, "first forward match found")
+    testing.AssertEqualInt(0, first.Start, "first match start")
+    testing.AssertEqualInt(5, first.End, "first match end")
+    testing.AssertFalse(first.Wrapped, "first match did not wrap")
+
+    second := sourceview.SearchForward(search, 1)
+    testing.AssertTrue(second.Found, "second forward match found")
+    testing.AssertEqualInt(11, second.Start, "second match start")
+    testing.AssertEqualInt(16, second.End, "second match end")
+
+    wrapped := sourceview.SearchForward(search, 16)
+    testing.AssertTrue(wrapped.Found, "wrap-around match found")
+    testing.AssertTrue(wrapped.Wrapped, "wrap-around reported")
+    testing.AssertEqualInt(0, wrapped.Start, "wrapped match start")
+
+    back := sourceview.SearchBackward(search, 16)
+    testing.AssertTrue(back.Found, "backward match found")
+    testing.AssertEqualInt(11, back.Start, "backward match start")
+
+    testing.AssertEqualInt(2, sourceview.SearchOccurrencePosition(search, second.Start, second.End), "second occurrence position")
+    testing.AssertEqualString("", sourceview.SearchContextRegexError(search), "literal search has no regex error")
+
+    replaceErr := sourceview.SearchReplace(search, first.Start, first.End, "gamma")
+    testing.AssertEqualString("", replaceErr, "single replacement succeeds")
+    testing.AssertEqualString("gamma beta alpha", gnome.TextBufferGetText(buf), "single replacement text")
+
+    count, allErr := sourceview.SearchReplaceAll(search, "omega")
+    testing.AssertEqualString("", allErr, "replace-all succeeds")
+    testing.AssertEqualInt(1, count, "replace-all count")
+    testing.AssertEqualString("gamma beta omega", gnome.TextBufferGetText(buf), "replace-all text")
+
+    sourceview.SearchSettingsSetRegexEnabled(settings, true)
+    sourceview.SearchSettingsSetText(settings, "(")
+    testing.AssertTrue(str.Len(sourceview.SearchContextRegexError(search)) > 0, "invalid regex reports owned error safely")
+
+    gnome.Unref(search)
+    gnome.Unref(settings)
+    gnome.Unref(buf)
+}
+
+// TestSearchAsync performs a real asynchronous search inside a temporary
+// GApplication main loop, guarding the GAsyncReadyCallback ABI and the
+// GtkTextIter-to-offset result conversion.
+pub fn TestSearchAsync() {
+    sourceview.Init()
+    resetAsyncHandles()
+    asyncErr = "not-run"
+    asyncFound = false
+    asyncStart = -1
+    asyncEnd = -1
+    asyncWrapped = false
+
+    app := gnome.GApplicationNew(asyncTestAppID("com.example.SkinkSourceSearchTest"))
+    asyncApp = app
+    gnome.Signal(app, "activate", onSearchActivate)
+    gnome.ApplicationHold(app)
+    watchdog := gnome.TimeoutAdd(5000, onAsyncTimeout)
+    status := gnome.ApplicationRun(app)
+    gnome.SourceRemove(watchdog)
+    testing.AssertEqualInt(0, status, "search application exits successfully")
+    testing.AssertEqualString("", asyncErr, "asynchronous search finishes successfully")
+    testing.AssertTrue(asyncFound, "asynchronous match found")
+    testing.AssertEqualInt(16, asyncStart, "asynchronous match start")
+    testing.AssertEqualInt(21, asyncEnd, "asynchronous match end")
+    testing.AssertFalse(asyncWrapped, "asynchronous match did not wrap")
+
+    unrefAsync(asyncOperation)
+    unrefAsync(asyncBuffer)
+    gnome.Unref(app)
+}
+
+// TestCompletionHelpers verifies provider construction, buffer
+// registration, and fuzzy matching. Provider construction is UI-adjacent
+// in GtkSourceView and therefore remains display-gated even though the
+// completion popover is never shown.
+pub fn TestCompletionHelpers() {
+    matched, prio := sourceview.CompletionFuzzyMatch("document-open", "doc")
+    testing.AssertTrue(matched, "fuzzy completion match")
+    testing.AssertTrue(prio >= 0, "fuzzy completion priority non-negative")
+
+    if !gnome.InitCheck() {
+        println("SKIP TestCompletionHelpers providers: no display")
+        return
+    }
+
+    buf := sourceview.BufferNew()
+    words := sourceview.CompletionWordsNew("Words")
+    testing.AssertTrue(int64(words) != 0, "words provider constructs")
+    sourceview.CompletionWordsRegister(words, buf)
+    sourceview.CompletionWordsUnregister(words, buf)
+
+    snippets := sourceview.CompletionSnippetsNew()
+    testing.AssertTrue(int64(snippets) != 0, "snippets provider constructs")
+
+    gnome.Unref(snippets)
+    gnome.Unref(words)
+    gnome.Unref(buf)
+}
+
+// TestSnippets verifies programmatic snippet/chunk construction and the
+// shared snippet manager search-path surface.
+pub fn TestSnippets() {
+    snippet := sourceview.SnippetNew("fn", "skink")
+    testing.AssertTrue(int64(snippet) != 0, "snippet constructs")
+    sourceview.SnippetSetName(snippet, "Function")
+    testing.AssertEqualString("Function", sourceview.SnippetGetName(snippet), "snippet name round-trip")
+    testing.AssertEqualString("fn", sourceview.SnippetGetTrigger(snippet), "snippet trigger round-trip")
+    testing.AssertEqualString("skink", sourceview.SnippetGetLanguageID(snippet), "snippet language round-trip")
+    sourceview.SnippetSetDescription(snippet, "insert a function")
+    testing.AssertEqualString("insert a function", sourceview.SnippetGetDescription(snippet), "snippet description round-trip")
+
+    chunk := sourceview.SnippetChunkNew()
+    sourceview.SnippetChunkSetText(chunk, "fn main() {}")
+    sourceview.SnippetChunkSetTextSet(chunk, true)
+    sourceview.SnippetChunkSetFocusPosition(chunk, 1)
+    sourceview.SnippetChunkSetTooltipText(chunk, "function body")
+    testing.AssertEqualString("fn main() {}", sourceview.SnippetChunkGetText(chunk), "chunk text round-trip")
+    testing.AssertTrue(sourceview.SnippetChunkGetTextSet(chunk), "chunk text-set round-trip")
+    testing.AssertEqualInt(1, sourceview.SnippetChunkGetFocusPosition(chunk), "chunk focus round-trip")
+    testing.AssertEqualString("function body", sourceview.SnippetChunkGetTooltipText(chunk), "chunk tooltip round-trip")
+
+    sourceview.SnippetAddChunk(snippet, chunk)
+    gnome.Unref(chunk)
+    testing.AssertEqualInt(1, sourceview.SnippetChunkCount(snippet), "snippet chunk count")
+
+    parsed, parseErr := sourceview.SnippetNewParsed("hello ${1:world}")
+    testing.AssertEqualString("", parseErr, "parsed snippet succeeds")
+    testing.AssertTrue(int64(parsed) != 0, "parsed snippet handle")
+    testing.AssertEqualInt(2, sourceview.SnippetChunkCount(parsed), "parsed snippet chunk count")
+
+    manager := sourceview.SnippetManagerDefault()
+    testing.AssertTrue(int64(manager) != 0, "snippet manager exists")
+    groups := sourceview.SnippetManagerListGroups(manager)
+    for groupName in groups {
+        testing.AssertTrue(str.Len(groupName) > 0, "snippet group names are non-empty")
+    }
+    testing.AssertTrue(len(sourceview.SnippetManagerSearchPath(manager)) > 0, "snippet search path is populated")
+
+    gnome.Unref(parsed)
+    gnome.Unref(snippet)
+}
+
+// TestEncodingsAndFiles verifies encoding introspection and construction
+// of file/loader/saver objects without performing asynchronous I/O.
+pub fn TestEncodingsAndFiles() {
+    utf8 := sourceview.EncodingUTF8()
+    testing.AssertTrue(int64(utf8) != 0, "UTF-8 encoding exists")
+    testing.AssertEqualString("UTF-8", sourceview.EncodingCharset(utf8), "UTF-8 charset")
+    testing.AssertTrue(int64(sourceview.EncodingFromCharset("UTF-8")) != 0, "encoding lookup by charset")
+    testing.AssertTrue(len(sourceview.EncodingAll()) > 0, "encoding registry populated")
+    testing.AssertTrue(len(sourceview.EncodingDefaultCandidates()) > 0, "default encoding candidates populated")
+
+    file := sourceview.FileNewForPath("/tmp/skink-sourceview-test.txt")
+    testing.AssertTrue(int64(file) != 0, "file object constructs")
+    testing.AssertEqualString("/tmp/skink-sourceview-test.txt", sourceview.FileLocationPath(file), "file path round-trip")
+    testing.AssertEqualString("file:///tmp/skink-sourceview-test.txt", sourceview.FileLocationURI(file), "file URI round-trip")
+    testing.AssertTrue(sourceview.FileIsLocal(file), "file is local")
+    testing.AssertFalse(sourceview.FileDeleted(file), "missing file is not reported deleted before loading")
+
+    uriFile := sourceview.FileNew()
+    sourceview.FileSetLocationURI(uriFile, "file:///tmp/skink-sourceview-uri-test.txt")
+    testing.AssertEqualString("/tmp/skink-sourceview-uri-test.txt", sourceview.FileLocationPath(uriFile), "file URI location round-trip")
+
+    buf := sourceview.BufferNew()
+    loader := sourceview.FileLoaderNew(buf, file)
+    testing.AssertTrue(int64(loader) != 0, "file loader constructs")
+    testing.AssertEqualString("/tmp/skink-sourceview-test.txt", sourceview.FileLoaderLocationPath(loader), "loader location round-trip")
+    sourceview.FileLoaderSetCandidateEncodings(loader, []string{utf8})
+
+    saver := sourceview.FileSaverNew(buf, file)
+    testing.AssertTrue(int64(saver) != 0, "file saver constructs")
+    sourceview.FileSaverSetEncoding(saver, utf8)
+    testing.AssertEqualString("UTF-8", sourceview.EncodingCharset(sourceview.FileSaverGetEncoding(saver)), "saver encoding round-trip")
+    sourceview.FileSaverSetNewlineType(saver, sourceview.NewlineLF)
+    testing.AssertEqualInt(sourceview.NewlineLF, sourceview.FileSaverGetNewlineType(saver), "saver newline round-trip")
+    sourceview.FileSaverSetCompressionType(saver, sourceview.CompressionNone)
+    testing.AssertEqualInt(sourceview.CompressionNone, sourceview.FileSaverGetCompressionType(saver), "saver compression round-trip")
+    sourceview.FileSaverSetFlags(saver, sourceview.FileSaverCreateBackup)
+    testing.AssertEqualInt(sourceview.FileSaverCreateBackup, sourceview.FileSaverGetFlags(saver), "saver flags round-trip")
+
+    cancellable := sourceview.CancellableNew()
+    testing.AssertTrue(int64(cancellable) != 0, "cancellable constructs")
+    testing.AssertFalse(sourceview.CancellableIsCancelled(cancellable), "cancellable initially clear")
+    sourceview.CancellableCancel(cancellable)
+    testing.AssertTrue(sourceview.CancellableIsCancelled(cancellable), "cancellable cancellation visible")
+    sourceview.CancellableReset(cancellable)
+    testing.AssertFalse(sourceview.CancellableIsCancelled(cancellable), "cancellable reset")
+
+    gnome.Unref(cancellable)
+    gnome.Unref(saver)
+    gnome.Unref(loader)
+    gnome.Unref(buf)
+    gnome.Unref(uriFile)
+    gnome.Unref(file)
+}
+
+// TestFileLoaderAsync performs a real asynchronous GtkSourceFileLoader
+// operation inside a temporary GApplication main loop. This guards the
+// GAsyncReadyCallback ABI, not just constructor/link correctness.
+pub fn TestFileLoaderAsync() {
+    sourceview.Init()
+    resetAsyncHandles()
+    asyncLoadPath = "/tmp/skink-sourceview-load-" + strconv.Itoa(getpid()) + ".txt"
+    fs.Remove(asyncLoadPath)
+    fs.WriteAll(asyncLoadPath, "async load\nsecond line\n")
+    asyncErr = "not-run"
+    asyncText = ""
+
+    app := gnome.GApplicationNew(asyncTestAppID("com.example.SkinkSourceLoaderTest"))
+    asyncApp = app
+    gnome.Signal(app, "activate", onFileLoaderActivate)
+    gnome.ApplicationHold(app)
+    watchdog := gnome.TimeoutAdd(5000, onAsyncTimeout)
+    status := gnome.ApplicationRun(app)
+    gnome.SourceRemove(watchdog)
+    testing.AssertEqualInt(0, status, "loader application exits successfully")
+    testing.AssertEqualString("", asyncErr, "asynchronous load finishes successfully")
+    testing.AssertEqualString("async load\nsecond line", asyncText, "asynchronously loaded content")
+    testing.AssertTrue(sourceview.BufferGetImplicitTrailingNewline(asyncBuffer), "loader preserves trailing-newline state implicitly")
+
+    unrefAsync(asyncOperation)
+    unrefAsync(asyncFile)
+    unrefAsync(asyncBuffer)
+    gnome.Unref(app)
+    fs.Remove(asyncLoadPath)
+}
+
+// TestFileSaverAsync performs a real asynchronous GtkSourceFileSaver
+// operation and verifies the bytes written to disk.
+pub fn TestFileSaverAsync() {
+    sourceview.Init()
+    resetAsyncHandles()
+    asyncSavePath = "/tmp/skink-sourceview-save-" + strconv.Itoa(getpid()) + ".txt"
+    fs.Remove(asyncSavePath)
+    asyncErr = "not-run"
+    asyncText = ""
+
+    app := gnome.GApplicationNew(asyncTestAppID("com.example.SkinkSourceSaverTest"))
+    asyncApp = app
+    gnome.Signal(app, "activate", onFileSaverActivate)
+    gnome.ApplicationHold(app)
+    watchdog := gnome.TimeoutAdd(5000, onAsyncTimeout)
+    status := gnome.ApplicationRun(app)
+    gnome.SourceRemove(watchdog)
+    testing.AssertEqualInt(0, status, "saver application exits successfully")
+    testing.AssertEqualString("", asyncErr, "asynchronous save finishes successfully")
+    data, readErr := fs.ReadAll(asyncSavePath)
+    testing.AssertEqualString("", readErr.message, "saved file is readable")
+    testing.AssertEqualString("saved by GtkSourceView\n", data, "asynchronously saved content")
+
+    unrefAsync(asyncOperation)
+    unrefAsync(asyncFile)
+    unrefAsync(asyncBuffer)
+    gnome.Unref(app)
+    fs.Remove(asyncSavePath)
+}
+
+// TestWidgets exercises the GtkSourceView property surface, whitespace
+// drawer, gutters/renderers, mark attributes, completion controller, and
+// minimap. It requires a display and skips cleanly on headless systems.
+pub fn TestWidgets() {
+    if !gnome.InitCheck() {
+        println("SKIP TestWidgets: no display")
+        return
+    }
+    sourceview.Init()
+
+    buf := sourceview.BufferNewForLanguageID("c")
+    view := sourceview.ViewNewWithBuffer(buf)
+    testing.AssertTrue(int64(view) != 0, "source view constructs")
+    testing.AssertTrue(int64(sourceview.ViewGetBuffer(view)) == int64(buf), "view exposes source buffer")
+
+    sourceview.ViewSetShowLineNumbers(view, true)
+    testing.AssertTrue(sourceview.ViewGetShowLineNumbers(view), "line numbers on")
+    sourceview.ViewSetShowLineMarks(view, true)
+    testing.AssertTrue(sourceview.ViewGetShowLineMarks(view), "line marks on")
+    sourceview.ViewSetHighlightCurrentLine(view, true)
+    testing.AssertTrue(sourceview.ViewGetHighlightCurrentLine(view), "current-line highlight on")
+    sourceview.ViewSetShowRightMargin(view, true)
+    testing.AssertTrue(sourceview.ViewGetShowRightMargin(view), "right margin on")
+    sourceview.ViewSetRightMarginPosition(view, 88)
+    testing.AssertEqualInt(88, sourceview.ViewGetRightMarginPosition(view), "right margin position")
+    sourceview.ViewSetTabWidth(view, 4)
+    testing.AssertEqualInt(4, sourceview.ViewGetTabWidth(view), "tab width")
+    sourceview.ViewSetIndentWidth(view, 4)
+    testing.AssertEqualInt(4, sourceview.ViewGetIndentWidth(view), "indent width")
+    sourceview.ViewSetAutoIndent(view, true)
+    testing.AssertTrue(sourceview.ViewGetAutoIndent(view), "auto indent on")
+    sourceview.ViewSetInsertSpacesInsteadOfTabs(view, true)
+    testing.AssertTrue(sourceview.ViewGetInsertSpacesInsteadOfTabs(view), "spaces instead of tabs")
+    sourceview.ViewSetIndentOnTab(view, true)
+    testing.AssertTrue(sourceview.ViewGetIndentOnTab(view), "indent-on-tab on")
+    sourceview.ViewSetSmartBackspace(view, true)
+    testing.AssertTrue(sourceview.ViewGetSmartBackspace(view), "smart backspace on")
+    sourceview.ViewSetSmartHomeEnd(view, sourceview.SmartHomeEndAlways)
+    testing.AssertEqualInt(sourceview.SmartHomeEndAlways, sourceview.ViewGetSmartHomeEnd(view), "smart home/end")
+    sourceview.ViewSetBackgroundPattern(view, sourceview.BackgroundPatternGrid)
+    testing.AssertEqualInt(sourceview.BackgroundPatternGrid, sourceview.ViewGetBackgroundPattern(view), "background pattern")
+    sourceview.ViewSetEnableSnippets(view, true)
+    testing.AssertTrue(sourceview.ViewGetEnableSnippets(view), "snippets enabled")
+
+    gnome.TextBufferSetText(buf, "one\ntwo\n")
+    sourceview.ViewIndentLines(view, 0, gnome.TextBufferCharCount(buf))
+    testing.AssertEqualString("    one\n    two\n", gnome.TextBufferGetText(buf), "indent lines transformation")
+    sourceview.ViewUnindentLines(view, 0, gnome.TextBufferCharCount(buf))
+    testing.AssertEqualString("one\ntwo\n", gnome.TextBufferGetText(buf), "unindent lines transformation")
+    testing.AssertEqualInt(0, sourceview.ViewVisualColumn(view, 0), "visual column at line start")
+
+    drawer := sourceview.ViewSpaceDrawer(view)
+    testing.AssertTrue(int64(drawer) != 0, "view has a space drawer")
+    sourceview.SpaceDrawerSetTypesForLocations(drawer, sourceview.SpaceLocationAll, sourceview.SpaceTypeSpace + sourceview.SpaceTypeTab)
+    types := sourceview.SpaceDrawerGetTypesForLocations(drawer, sourceview.SpaceLocationAll)
+    testing.AssertTrue((types & sourceview.SpaceTypeSpace) != 0, "space drawing configured")
+    sourceview.SpaceDrawerSetEnableMatrix(drawer, true)
+    testing.AssertTrue(sourceview.SpaceDrawerGetEnableMatrix(drawer), "space matrix enabled")
+
+    gutter := sourceview.ViewGutter(view, sourceview.TextWindowLeft)
+    testing.AssertTrue(int64(gutter) != 0, "left gutter exists")
+    renderer := sourceview.GutterRendererTextNew()
+    sourceview.GutterRendererTextSetText(renderer, "!")
+    sourceview.GutterRendererSetXPad(renderer, 3)
+    testing.AssertEqualInt(3, sourceview.GutterRendererGetXPad(renderer), "renderer x padding")
+    testing.AssertTrue(sourceview.GutterInsert(gutter, renderer, sourceview.GutterPositionMarks - 1), "text renderer inserted")
+    sourceview.GutterReorder(gutter, renderer, sourceview.GutterPositionMarks - 2)
+    sourceview.GutterRemove(gutter, renderer)
+
+    attrs := sourceview.MarkAttributesNew()
+    sourceview.MarkAttributesSetIconName(attrs, "dialog-warning-symbolic")
+    testing.AssertEqualString("dialog-warning-symbolic", sourceview.MarkAttributesGetIconName(attrs), "mark icon round-trip")
+    color, colorOK := sourceview.RGBAParse("#4080C0")
+    testing.AssertTrue(colorOK, "RGBA color parses")
+    testing.AssertEqualString("rgb(64,128,192)", sourceview.RGBAToString(color), "RGBA canonical string")
+    sourceview.MarkAttributesSetBackground(attrs, color)
+    gotColor, hasColor := sourceview.MarkAttributesGetBackground(attrs)
+    testing.AssertTrue(hasColor, "mark background set")
+    testing.AssertEqualString("rgb(64,128,192)", sourceview.RGBAToString(gotColor), "mark background round-trip")
+    sourceview.ViewSetMarkAttributes(view, "diagnostics", attrs, 1)
+    gotAttrs, prio := sourceview.ViewGetMarkAttributes(view, "diagnostics")
+    testing.AssertTrue(int64(gotAttrs) != 0, "mark attributes retrievable")
+    testing.AssertEqualInt(1, prio, "mark attributes priority")
+
+    completion := sourceview.ViewCompletion(view)
+    testing.AssertTrue(int64(completion) != 0, "view has completion controller")
+    sourceview.CompletionSetPageSize(completion, 7)
+    testing.AssertEqualInt(7, sourceview.CompletionGetPageSize(completion), "completion page size")
+    words := sourceview.CompletionWordsNew("Words")
+    sourceview.CompletionWordsRegister(words, buf)
+    sourceview.CompletionAddProvider(completion, words)
+    sourceview.CompletionRemoveProvider(completion, words)
+    sourceview.CompletionWordsUnregister(words, buf)
+
+    minimap := sourceview.MapNew()
+    sourceview.MapSetView(minimap, view)
+    testing.AssertTrue(int64(sourceview.MapGetView(minimap)) == int64(view), "minimap tracks source view")
+
+    win := gnome.WindowNew()
+    scroll := gnome.ScrolledWindowNew()
+    gnome.ScrolledWindowSetChild(scroll, view)
+    gnome.WindowSetChild(win, scroll)
+    gnome.WindowDestroy(win)
+
+    gnome.Unref(words)
+    gnome.Unref(attrs)
+    gnome.Unref(buf)
+}

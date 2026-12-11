@@ -141,11 +141,11 @@ pub fn TestWidgets() {
     cr := adwaita.ComboRowNew()
     adwaita.RowSetTitle(cr, "Size")
     adwaita.ComboRowSetModel(cr, model)
+    gnome.Unref(model)
     adwaita.ComboRowSetSelected(cr, 1)
     testing.AssertEqualInt(1, adwaita.ComboRowGetSelected(cr), "combo selected")
     adwaita.ComboRowSetEnableSearch(cr, true)
     adwaita.PreferencesGroupAdd(grp, cr)
-    // ComboRowSetModel transfers model ownership — do not unref.
 
     ety := adwaita.EntryRowNew()
     adwaita.RowSetTitle(ety, "Name")
